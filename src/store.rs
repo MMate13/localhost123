@@ -1,0 +1,300 @@
+//! Persistence: one redb file holding every record, plus the record types.
+use crate::error::{fail, Res};
+use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::path::Path;
+
+pub type Table = TableDefinition<'static, u64, &'static [u8]>;
+pub const USERS: Table = TableDefinition::new("users");
+/// Message metadata, keyed by `msg_key(user, message id)`.
+pub const MSGS: Table = TableDefinition::new("messages");
+/// Raw RFC 5322 messages. One blob can be shared by several mailboxes.
+pub const BLOBS: Table = TableDefinition::new("blobs");
+pub const BLOB_REFS: Table = TableDefinition::new("blob_refs");
+/// Bytes used, per user.
+pub const USAGE: Table = TableDefinition::new("usage");
+/// Shifts, keyed by `day number << 32 | id` so a date range is a key range.
+pub const SHIFTS: Table = TableDefinition::new("shifts");
+pub const HOLIDAYS: Table = TableDefinition::new("holidays");
+pub const MAILLOG: Table = TableDefinition::new("mail_log");
+/// Settings, sessions ("session:…") and usernames ("name:…").
+const NAMED: TableDefinition<&str, &[u8]> = TableDefinition::new("named");
+
+pub const GIB: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_QUOTA: u64 = 5 * GIB;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct User {
+    pub id: u64,
+    pub username: String,
+    pub name: String,
+    pub position: String,
+    pub color: u8,
+    pub admin: bool,
+    /// Appears as a row in the schedule.
+    pub scheduled: bool,
+    pub active: bool,
+    pub must_change: bool,
+    pub quota: u64,
+    /// Argon2id hash; the password itself is never stored.
+    pub hash: String,
+    pub created: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Template {
+    pub name: String,
+    pub start: String,
+    pub end: String,
+    pub color: u8,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub org: String,
+    pub domain: String,
+    /// Earlier domains still accepted for delivery, so old addresses keep working.
+    pub old_domains: Vec<String>,
+    pub templates: Vec<Template>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Session {
+    pub user: u64,
+    pub expires: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Addr {
+    pub name: String,
+    pub email: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Folder {
+    Inbox,
+    Sent,
+    Drafts,
+    Trash,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Msg {
+    pub id: u64,
+    pub blob: u64,
+    pub folder: Folder,
+    /// Where "restore" puts a trashed message back.
+    pub home: Folder,
+    pub from: Addr,
+    pub to: Vec<Addr>,
+    pub cc: Vec<Addr>,
+    pub subject: String,
+    pub preview: String,
+    pub date: i64,
+    pub size: u64,
+    pub read: bool,
+    pub attachments: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Shift {
+    pub id: u64,
+    pub user: u64,
+    pub date: String,
+    pub start: String,
+    pub end: String,
+    pub label: String,
+    pub note: String,
+    pub color: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Pending,
+    Approved,
+    Declined,
+    Cancelled,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Holiday {
+    pub id: u64,
+    pub user: u64,
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub note: String,
+    pub status: Status,
+    pub comment: String,
+    pub decided_by: String,
+    pub created: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct LogEntry {
+    pub id: u64,
+    pub time: i64,
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub size: u64,
+    pub via: String,
+    pub delivered: bool,
+    pub detail: String,
+}
+
+pub fn msg_key(user: u64, id: u64) -> u64 {
+    user << 40 | id
+}
+pub fn msg_range(user: u64) -> (u64, u64) {
+    (user << 40, (user + 1) << 40)
+}
+
+pub struct Store {
+    db: Database,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Res<Store> {
+        let db = Database::builder().set_cache_size(64 << 20).create(path)?;
+        let tx = db.begin_write()?;
+        for t in [USERS, MSGS, BLOBS, BLOB_REFS, USAGE, SHIFTS, HOLIDAYS, MAILLOG] {
+            tx.open_table(t)?;
+        }
+        tx.open_table(NAMED)?;
+        tx.commit()?;
+        Ok(Store { db })
+    }
+
+    pub fn read<T>(&self, f: impl FnOnce(&ReadTransaction) -> Res<T>) -> Res<T> {
+        f(&self.db.begin_read()?)
+    }
+
+    /// Runs `f` in a transaction: everything it wrote is kept if it returns Ok,
+    /// nothing is if it returns Err.
+    pub fn write<T>(&self, f: impl FnOnce(&WriteTransaction) -> Res<T>) -> Res<T> {
+        let tx = self.db.begin_write()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+}
+
+/// Reads that work in both kinds of transaction.
+pub trait Tx {
+    fn raw(&self, t: Table, key: u64) -> Res<Option<Vec<u8>>>;
+    fn named_raw(&self, key: &str) -> Res<Option<Vec<u8>>>;
+    fn named_with_prefix(&self, prefix: &str) -> Res<Vec<(String, Vec<u8>)>>;
+    /// Visits keys in `lo..hi`, newest first if `rev`, until `f` returns false.
+    fn scan(&self, t: Table, range: (u64, u64), rev: bool, f: &mut dyn FnMut(u64, &[u8]) -> Res<bool>) -> Res<()>;
+
+    fn get<T: DeserializeOwned>(&self, t: Table, key: u64) -> Res<Option<T>> {
+        self.raw(t, key)?.map(|b| Ok(serde_json::from_slice(&b)?)).transpose()
+    }
+    fn named<T: DeserializeOwned>(&self, key: &str) -> Res<Option<T>> {
+        self.named_raw(key)?.map(|b| Ok(serde_json::from_slice(&b)?)).transpose()
+    }
+    fn list<T: DeserializeOwned>(&self, t: Table, range: (u64, u64)) -> Res<Vec<T>> {
+        let mut out = Vec::new();
+        self.scan(t, range, false, &mut |_, b| {
+            out.push(serde_json::from_slice(b)?);
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+    fn all<T: DeserializeOwned>(&self, t: Table) -> Res<Vec<T>> {
+        self.list(t, (0, u64::MAX))
+    }
+    fn user(&self, id: u64) -> Res<User> {
+        self.get(USERS, id)?.ok_or_else(|| fail(404, "That person no longer exists."))
+    }
+    fn user_by_name(&self, username: &str) -> Res<Option<User>> {
+        match self.named::<u64>(&format!("name:{username}"))? {
+            Some(id) => self.get(USERS, id),
+            None => Ok(None),
+        }
+    }
+    fn settings(&self) -> Res<Settings> {
+        self.named("settings")?.ok_or_else(|| fail(409, "Setup has not been completed yet."))
+    }
+    fn usage(&self, user: u64) -> Res<u64> {
+        Ok(self.get(USAGE, user)?.unwrap_or(0))
+    }
+}
+
+macro_rules! impl_tx {
+    ($t:ty) => {
+        impl Tx for $t {
+            fn raw(&self, t: Table, key: u64) -> Res<Option<Vec<u8>>> {
+                Ok(self.open_table(t)?.get(key)?.map(|v| v.value().to_vec()))
+            }
+            fn named_raw(&self, key: &str) -> Res<Option<Vec<u8>>> {
+                Ok(self.open_table(NAMED)?.get(key)?.map(|v| v.value().to_vec()))
+            }
+            fn named_with_prefix(&self, prefix: &str) -> Res<Vec<(String, Vec<u8>)>> {
+                let mut out = Vec::new();
+                for row in self.open_table(NAMED)?.range(prefix..)? {
+                    let (k, v) = row?;
+                    if !k.value().starts_with(prefix) {
+                        break;
+                    }
+                    out.push((k.value().to_string(), v.value().to_vec()));
+                }
+                Ok(out)
+            }
+            fn scan(&self, t: Table, range: (u64, u64), rev: bool, f: &mut dyn FnMut(u64, &[u8]) -> Res<bool>) -> Res<()> {
+                let table = self.open_table(t)?;
+                let mut rows = table.range(range.0..range.1)?;
+                while let Some(row) = if rev { rows.next_back() } else { rows.next() } {
+                    let (k, v) = row?;
+                    if !f(k.value(), v.value())? {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+    };
+}
+impl_tx!(ReadTransaction);
+impl_tx!(WriteTransaction);
+
+pub trait WriteTx: Tx {
+    fn put_raw(&self, t: Table, key: u64, value: &[u8]) -> Res<()>;
+    fn del(&self, t: Table, key: u64) -> Res<()>;
+    fn put_named_raw(&self, key: &str, value: &[u8]) -> Res<()>;
+    fn del_named(&self, key: &str) -> Res<()>;
+
+    fn put<T: Serialize>(&self, t: Table, key: u64, value: &T) -> Res<()> {
+        self.put_raw(t, key, &serde_json::to_vec(value)?)
+    }
+    fn put_named<T: Serialize>(&self, key: &str, value: &T) -> Res<()> {
+        self.put_named_raw(key, &serde_json::to_vec(value)?)
+    }
+    fn next_id(&self) -> Res<u64> {
+        let id = self.named::<u64>("seq")?.unwrap_or(0) + 1;
+        self.put_named("seq", &id)?;
+        Ok(id)
+    }
+}
+
+impl WriteTx for WriteTransaction {
+    fn put_raw(&self, t: Table, key: u64, value: &[u8]) -> Res<()> {
+        self.open_table(t)?.insert(key, value)?;
+        Ok(())
+    }
+    fn del(&self, t: Table, key: u64) -> Res<()> {
+        self.open_table(t)?.remove(key)?;
+        Ok(())
+    }
+    fn put_named_raw(&self, key: &str, value: &[u8]) -> Res<()> {
+        self.open_table(NAMED)?.insert(key, value)?;
+        Ok(())
+    }
+    fn del_named(&self, key: &str) -> Res<()> {
+        self.open_table(NAMED)?.remove(key)?;
+        Ok(())
+    }
+}

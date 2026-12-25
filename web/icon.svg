@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="localhost123">
+  <rect width="64" height="64" rx="14" fill="#0e5a48"/>
+  <rect x="9" y="13" width="46" height="39" rx="5" fill="#fff"/>
+  <path d="M14 13h36a5 5 0 0 1 4.6 3L34.6 29.2a5 5 0 0 1-5.2 0L9.4 16a5 5 0 0 1 4.6-3z" fill="#a9d8c8"/>
+  <rect x="14" y="32" width="15" height="6" rx="2" fill="#f2a71b"/>
+  <rect x="32" y="32" width="18" height="6" rx="2" fill="#2f7fd1"/>
+  <rect x="14" y="41" width="22" height="6" rx="2" fill="#e0533d"/>
+  <rect x="39" y="41" width="11" height="6" rx="2" fill="#0e8f6e"/>
+</svg>

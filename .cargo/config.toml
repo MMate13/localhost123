@@ -1,0 +1,7 @@
+# The GNU linker shipped with this toolchain (binutils 2.44) builds a broken
+# import table when several crates import from the same DLL: some functions, such
+# as CloseHandle, are never resolved and the program crashes when it calls them.
+# LLVM's linker, which also comes with Rust, gets it right.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes"]

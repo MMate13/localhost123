@@ -1,0 +1,13 @@
+{
+  "name": "localhost123",
+  "short_name": "localhost123",
+  "description": "Mail and shifts for your team",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f2f6f4",
+  "theme_color": "#0e5a48",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" },
+    { "src": "/icon.png", "sizes": "256x256", "type": "image/png" }
+  ]
+}
