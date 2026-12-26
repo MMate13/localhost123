@@ -1,11 +1,13 @@
 //! localhost123: local mail and shift scheduling, used through a web browser.
 mod auth;
+mod bonuses;
 mod error;
 mod groups;
 mod mail;
 mod schedule;
 mod smtp;
 mod store;
+mod taxes;
 #[cfg(test)]
 mod tests;
 mod util;

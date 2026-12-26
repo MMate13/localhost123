@@ -2,6 +2,7 @@
 use crate::error::{fail, Res};
 use crate::groups;
 use crate::store::*;
+use crate::taxes::valid_profile;
 use crate::util::{line, now, required};
 use crate::wages::{set_rate, valid_max, RateInput};
 use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
@@ -195,6 +196,9 @@ pub struct UserInput {
     /// The groups to be in; None leaves them as they are.
     #[serde(default)]
     pub groups: Option<Vec<u64>>,
+    /// None leaves it as it is.
+    #[serde(default)]
+    pub tax: Option<TaxProfile>,
 }
 fn yes() -> bool {
     true
@@ -221,6 +225,7 @@ pub fn create_user(tx: &impl WriteTx, input: UserInput, hash: String, must_chang
         created: now(),
         max_minutes: valid_max(input.max_minutes)?,
         wages,
+        tax: valid_profile(input.tax.unwrap_or_default())?,
         username,
     };
     if user.id >= 1 << 23 {
@@ -264,6 +269,9 @@ pub fn update_user(tx: &impl WriteTx, id: u64, input: UserInput) -> Res<User> {
     if let Some(w) = input.wage {
         set_rate(&mut u.wages, w)?;
     }
+    if let Some(t) = input.tax {
+        u.tax = valid_profile(t)?;
+    }
     tx.put(USERS, id, &u)?;
     if let Some(g) = input.groups {
         groups::set_groups(tx, id, &g)?;
@@ -290,6 +298,7 @@ pub fn delete_user(tx: &impl WriteTx, id: u64) -> Res<()> {
         tx.del(HOLIDAYS, h.id)?;
     }
     groups::set_groups(tx, id, &[])?;
+    crate::bonuses::forget(tx, id)?;
     end_sessions(tx, id, None)?;
     tx.del(USAGE, id)?;
     tx.del_named(&format!("name:{}", u.username))?;

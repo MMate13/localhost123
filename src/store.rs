@@ -18,6 +18,8 @@ pub const SHIFTS: Table = TableDefinition::new("shifts");
 pub const HOLIDAYS: Table = TableDefinition::new("holidays");
 pub const MAILLOG: Table = TableDefinition::new("mail_log");
 pub const GROUPS: Table = TableDefinition::new("groups");
+pub const BONUSES: Table = TableDefinition::new("bonuses");
+pub const DENIALS: Table = TableDefinition::new("bonus_denials");
 /// Settings, sessions ("session:…") and usernames ("name:…").
 const NAMED: TableDefinition<&str, &[u8]> = TableDefinition::new("named");
 
@@ -45,6 +47,8 @@ pub struct User {
     pub max_minutes: Option<u32>,
     #[serde(default)]
     pub wages: Vec<Rate>,
+    #[serde(default)]
+    pub tax: TaxProfile,
 }
 
 /// An hourly wage that applies from a day on, in hundredths of the currency.
@@ -53,6 +57,90 @@ pub struct User {
 pub struct Rate {
     pub from: String,
     pub wage: Option<u64>,
+}
+
+/// Whose taxes take-home pay is worked out with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Country {
+    #[default]
+    None,
+    Hungary,
+}
+
+/// What decides how much tax a person pays.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaxProfile {
+    /// None uses the company's.
+    pub country: Option<Country>,
+    /// Children this person claims the family credit for.
+    pub children: u8,
+    /// The month of the 25th birthday, as `YYYY-MM`.
+    pub turns_25: Option<String>,
+    /// Has the income tax exemption for mothers.
+    pub mother: bool,
+}
+
+/// One year's tax rules. Rates are in hundredths of a percent, amounts are per
+/// month and in hundredths of the currency.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaxYear {
+    pub year: i64,
+    pub income_tax: u64,
+    pub contribution: u64,
+    /// Taken off the tax on pay up to the minimum wage; fades out at twice that.
+    pub wage_credit: u64,
+    pub minimum_wage: u64,
+    /// Pay that is free of income tax under 25, and for mothers. None has no limit.
+    pub under_25: u64,
+    pub mothers: Option<u64>,
+    /// Off the tax for each child, with one, two, and three or more children.
+    pub children: [u64; 3],
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BonusSettings {
+    pub rules: Vec<BonusRule>,
+    /// Ready-made comments for giving and for denying a bonus.
+    pub comments: Vec<String>,
+    pub denials: Vec<String>,
+}
+
+/// A bonus that everyone gets each time they have worked for so long.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BonusRule {
+    pub minutes: u32,
+    pub amount: u64,
+    /// Work from this day on counts, up to and including `to`.
+    pub from: String,
+    pub to: Option<String>,
+    /// Start counting again each month, instead of carrying hours over.
+    #[serde(default)]
+    pub monthly: bool,
+}
+
+/// A bonus given by hand.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Bonus {
+    pub id: u64,
+    pub user: u64,
+    pub date: String,
+    pub amount: u64,
+    pub comment: String,
+    pub by: String,
+}
+
+/// A time in which a person gets no bonuses.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Denial {
+    pub id: u64,
+    pub user: u64,
+    pub from: String,
+    pub to: Option<String>,
+    pub comment: String,
+    pub by: String,
 }
 
 /// People who share a mail address and a section in the schedule. A person can be
@@ -90,6 +178,13 @@ pub struct Settings {
     /// ISO 4217 code.
     #[serde(default = "default_currency")]
     pub currency: String,
+    #[serde(default)]
+    pub country: Country,
+    /// Entered or changed by an administrator; the rest is built in.
+    #[serde(default)]
+    pub tax_years: Vec<TaxYear>,
+    #[serde(default)]
+    pub bonus: BonusSettings,
 }
 pub fn default_currency() -> String {
     "HUF".into()
@@ -212,7 +307,7 @@ impl Store {
     pub fn open(path: &Path) -> Res<Store> {
         let db = Database::builder().set_cache_size(64 << 20).create(path)?;
         let tx = db.begin_write()?;
-        for t in [USERS, MSGS, BLOBS, BLOB_REFS, USAGE, SHIFTS, HOLIDAYS, MAILLOG, GROUPS] {
+        for t in [USERS, MSGS, BLOBS, BLOB_REFS, USAGE, SHIFTS, HOLIDAYS, MAILLOG, GROUPS, BONUSES, DENIALS] {
             tx.open_table(t)?;
         }
         tx.open_table(NAMED)?;

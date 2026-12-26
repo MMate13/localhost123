@@ -171,8 +171,12 @@ function hours(s) {
   const n = m(s.end) - m(s.start);
   return (n > 0 ? n : n + 1440) / 60;
 }
-/** Hours that count: attendance may say less than what was planned. */
-const worked = s => (s.outcome === 'absent' ? 0 : s.outcome === 'unfinished' ? s.worked / 60 : hours(s));
+/** Time at work: attendance may say less than what was planned. */
+const present = s => (s.outcome === 'absent' ? 0 : s.outcome === 'unfinished' ? s.worked / 60 : hours(s));
+const breakOf = s => Math.min(S.breakMinutes / 60, present(s));
+/** Hours that count, for pay as well as for the weekly maximum: without the break. */
+const worked = s => present(s) - breakOf(s);
+const breakText = s => (breakOf(s) > 0 ? `${Math.round(breakOf(s) * 60)} min break` : null);
 const started = s => parse(s.date).setHours(...s.start.split(':')) <= Date.now();
 const hrs = n => `${Math.round(n * 100) / 100} h`;
 function bytes(n) {
@@ -385,7 +389,7 @@ async function start() {
     const s = await api('GET', 'state');
     if (s.setup) return setupScreen();
     if (!s.me) return loginScreen(s.settings.org);
-    Object.assign(S, { me: s.me, settings: s.settings, smtp: s.smtp, kinds: s.kinds, maxUpload: s.max_upload, unread: 0, pending: 0 });
+    Object.assign(S, { me: s.me, settings: s.settings, smtp: s.smtp, kinds: s.kinds, breakMinutes: s.break_minutes, maxUpload: s.max_upload, unread: 0, pending: 0 });
     if (s.me.must_change) return firstPasswordScreen();
     shell();
     await Promise.all([go(), pulse()]);
@@ -440,7 +444,7 @@ async function schedulePage() {
 }
 
 const OUTCOMES = { completed: 'Completed', unfinished: 'Unfinished', absent: 'No attendance' };
-const outcomeText = s => (s.outcome === 'unfinished' ? `Unfinished, ${hrs(worked(s))}` : s.outcome === 'absent' ? OUTCOMES.absent : null);
+const outcomeText = s => (s.outcome === 'unfinished' ? `Unfinished, after ${hrs(present(s))}` : s.outcome === 'absent' ? OUTCOMES.absent : null);
 const awayText = a => (a.kind || 'Away') + (a.status === 'pending' ? ' (requested)' : '');
 const awayTag = a => h('div', { class: 'away' + (a.status === 'pending' ? ' pending' : '') }, awayText(a));
 
@@ -449,7 +453,7 @@ function weekTable(plan, dates, awayOn, sections) {
   const chip = s => h(S.me.admin ? 'button' : 'div', {
     class: `shift c${s.color} ${s.outcome}`, title: s.note || null, type: S.me.admin ? 'button' : null,
     onclick: S.me.admin ? () => shiftBox(plan, s) : null,
-  }, h('b', null, `${s.start}–${s.end}`), outcomeText(s) && h('span', { class: 'mark' }, outcomeText(s)), s.label && h('span', null, s.label), s.note && h('span', { class: 'soft' }, s.note));
+  }, h('b', null, `${s.start}–${s.end}`), outcomeText(s) && h('span', { class: 'mark' }, outcomeText(s)), s.label && h('span', null, s.label), breakText(s) && h('span', { class: 'pause' }, breakText(s)), s.note && h('span', { class: 'soft' }, s.note));
   /** Hours, and how many people work on each day. Nobody counts twice. */
   const sums = people => {
     const ids = new Set(people.map(p => p.id));
@@ -492,7 +496,7 @@ function dayList(plan, dates, awayOn, sections) {
       shifts.map(s => h(S.me.admin ? 'button' : 'div', {
         class: `shift c${s.color} ${s.outcome}` + (s.user === S.me.id ? ' me' : ''), type: S.me.admin ? 'button' : null,
         onclick: S.me.admin ? () => shiftBox(plan, s) : null,
-      }, h('b', null, `${s.start}–${s.end}`), h('span', null, name(s.user)), (s.label || s.note || outcomeText(s)) && h('i', null, [outcomeText(s), s.label, s.note].filter(Boolean).join(' · ')))),
+      }, h('b', null, `${s.start}–${s.end}`), h('span', null, name(s.user)), h('i', null, [outcomeText(s), s.label, breakText(s), s.note].filter(Boolean).join(' · ')))),
       away.map(a => h('div', { class: 'away' + (a.status === 'pending' ? ' pending' : '') }, `${name(a.user)}: ${awayText(a)}`))];
   };
   return dates.map(d => {
@@ -513,8 +517,17 @@ function shiftBox(plan, s) {
   const end = h('input', { type: 'time', name: 'end', value: cur.end, required: true });
   const label = text('label', cur.label, { maxlength: 40, placeholder: 'Optional' });
   const colors = colorPick('color', cur.color);
+  const length = h('p', { class: 'soft', 'aria-live': 'polite' });
+  const measure = () => {
+    const t = { start: start.value, end: end.value };
+    length.textContent = t.start && t.end && t.start !== t.end ? `${hrs(worked(t))} of work, plus a ${S.breakMinutes}-minute break` : '';
+  };
+  start.addEventListener('input', measure);
+  end.addEventListener('input', measure);
+  measure();
   const use = t => {
     start.value = t.start; end.value = t.end; label.value = t.name;
+    measure();
     colors.querySelectorAll('input')[t.color].checked = true;
   };
   const action = s.id ? 'Save shift' : 'Add shift';
@@ -531,6 +544,7 @@ function shiftBox(plan, s) {
         h('label', null, h('input', { type: 'radio', name: 'type', onchange: () => use(t), checked: t.name === cur.label && t.start === cur.start && t.end === cur.end }),
           h('span', null, t.name)))),
       h('div', { class: 'pair' }, field('Start', start), field('End', end, 'Earlier than the start means the next day')),
+      length,
       s.id
         ? field('Date', h('input', { type: 'date', name: 'date', value: s.date, required: true }))
         : h('div', { class: 'field' }, h('span', null, 'Days'), h('div', { class: 'pick' }, [...Array(7).keys()].map(i => {
@@ -562,7 +576,7 @@ function shiftBox(plan, s) {
 function attendanceBox(s, name) {
   const full = hours(s);
   const time = h('input', { type: 'number', name: 'worked', min: 0, max: full, step: 'any', value: s.outcome === 'unfinished' ? String(Math.round(s.worked / 60 * 100) / 100) : '' });
-  const part = h('div', null, field('Hours worked', time, `Out of ${hrs(full)}. Only these are paid.`));
+  const part = h('div', null, field('Hours worked', time, `Out of ${hrs(full)}, counted from the start of the shift. These are paid, less the ${S.breakMinutes}-minute break.`));
   const show = v => { part.hidden = v !== 'unfinished'; time.required = !part.hidden; };
   show(s.outcome);
   dialog({
@@ -1083,6 +1097,22 @@ function handOverAll(list) {
   });
 }
 
+const COUNTRIES = { none: 'Don’t work it out', hungary: 'With Hungarian taxes' };
+const select = (name, options, value) => {
+  const e = h('select', { name }, Object.entries(options).map(([k, v]) => h('option', { value: k }, v)));
+  e.value = value;
+  return e;
+};
+function taxFields(t) {
+  return h('details', { class: 'more' }, h('summary', null, 'Take-home pay and tax reliefs'),
+    field('Take-home pay', select('country', { '': `Same as in Settings: ${COUNTRIES[S.settings.country]}`, ...COUNTRIES }, t.country || '')),
+    h('div', { class: 'pair' },
+      field('Children for the family credit', h('input', { type: 'number', name: 'children', min: 0, max: 20, step: 1, value: String(t.children) }), 'Only those this person claims it for'),
+      field('Month of the 25th birthday', h('input', { type: 'month', name: 'turns_25', value: t.turns_25 || '', pattern: '[0-9]{4}-[0-9]{2}', placeholder: 'YYYY-MM' }), 'For the under-25 exemption. Empty if already older.')),
+    check('mother', 'Has the income tax exemption for mothers', t.mother));
+}
+const readTax = f => ({ country: f.get('country') || null, children: Number(f.get('children')), turns_25: f.get('turns_25') || null, mother: f.has('mother') });
+
 function personBox(u, count = 0, groups = []) {
   const GB = 2 ** 30;
   const name = text('name', u?.name, { required: true, maxlength: 80 });
@@ -1104,6 +1134,7 @@ function personBox(u, count = 0, groups = []) {
         !u && field('Temporary password', text('password', newPassword(), { required: true, minlength: 8 }))),
       h('div', { class: 'pair' }, maxField(u?.max_minutes, base == null ? 'Empty means no maximum' : `Empty uses the default, ${hrs(base / 60)}`), wage.input),
       wage.more,
+      taxFields(u?.tax || { country: null, children: 0, turns_25: null, mother: false }),
       groupPick(groups, g => !!u && g.members.includes(u.id)),
       check('scheduled', 'Show on the schedule', u ? u.scheduled : true),
       check('admin', 'Administrator: manages people, shifts, holidays and settings', u?.admin),
@@ -1119,7 +1150,7 @@ function personBox(u, count = 0, groups = []) {
       const body = {
         name: f.get('name'), username: f.get('username'), position: f.get('position'), color: Number(f.get('color')),
         admin: f.has('admin'), scheduled: f.has('scheduled'), active: !u || self || f.has('active'),
-        quota: Math.round(Number(f.get('quota')) * GB), max_minutes: readMax(f), wage: wage.read(),
+        quota: Math.round(Number(f.get('quota')) * GB), max_minutes: readMax(f), wage: wage.read(), tax: readTax(f),
         groups: groups.length ? f.getAll('groups').map(Number) : null,
       };
       if (u && Math.abs(body.quota - u.quota) < GB / 1000) body.quota = u.quota;
@@ -1141,6 +1172,106 @@ function resetBox(u) {
   });
 }
 
+// ---- Bonuses ----
+
+const amountInput = cents => h('input', { type: 'number', name: 'amount', min: 0.01, max: 1e9, step: 'any', required: true, value: cents == null ? '' : String(cents / 100) });
+const dateInput = (name, value, props) => h('input', { type: 'date', name, value: value || '', ...props });
+const readAmount = f => Math.round(Number(f.get('amount')) * 100);
+
+/** A required comment, typed or picked from the ready-made ones. */
+function commentField(ready, value = '') {
+  const input = text('comment', value, { required: true, maxlength: 200, placeholder: 'Required' });
+  const picks = ready.map(c => h('input', { type: 'radio', name: 'ready', checked: c === value, onchange: () => { input.value = c; } }));
+  input.addEventListener('input', () => picks.forEach((p, i) => { p.checked = ready[i] === input.value; }));
+  return [field('Comment', input),
+    ready.length > 0 && h('div', { class: 'pick', role: 'radiogroup', 'aria-label': 'Ready-made comments' }, ready.map((c, i) => h('label', null, picks[i], h('span', null, c))))];
+}
+
+/** Gives a bonus, or changes bonus `b`. */
+function bonusBox(people, user, b) {
+  const who = h('select', { name: 'user', required: true }, people.map(p => h('option', { value: p.id }, p.name)));
+  if (user) who.value = String(user);
+  const day = b ? b.date : Pay.from <= today() && today() <= Pay.to ? today() : Pay.to;
+  dialog({
+    title: b ? 'Edit bonus' : 'Give a bonus', action: b ? 'Save bonus' : 'Give bonus',
+    body: [field('Person', who),
+      h('div', { class: 'pair' }, field(`Amount (${S.settings.currency})`, amountInput(b?.amount), 'Gross, like the wage'), field('Date', dateInput('date', day, { required: true }), 'Decides which month it is paid in')),
+      commentField(S.settings.bonus.comments, b?.comment)],
+    extra: close => b && btn('Delete', attempt(async () => { await api('DELETE', 'bonuses/' + b.id); close(); go(); }), 'bad'),
+    submit: async f => {
+      await api(b ? 'PUT' : 'POST', b ? 'bonuses/' + b.id : 'bonuses', { user: Number(f.get('user')), date: f.get('date'), amount: readAmount(f), comment: f.get('comment') });
+      go();
+    },
+  });
+}
+
+/** Denies a person bonuses, or changes denial `d`. */
+function denialBox(p, d) {
+  dialog({
+    title: d ? `No bonuses for ${p.name}` : `Deny bonuses to ${p.name}?`, action: d ? 'Save' : 'Deny bonuses',
+    body: [h('p', { class: 'soft' }, 'Bonuses in this time are not paid, neither automatic ones nor those given by hand.'),
+      h('div', { class: 'pair' }, field('First day', dateInput('from', d ? d.from : today(), { required: true })), field('Last day', dateInput('to', d?.to), 'Empty means until further notice')),
+      commentField(S.settings.bonus.denials, d?.comment)],
+    extra: close => d && btn('Remove', () => { close(); confirmBox(`Allow all bonuses for ${p.name}?`, 'This removes the entry, so the bonuses denied so far are paid as well. To allow bonuses only from now on, enter a last day instead.', 'Remove',
+      async () => { await api('DELETE', 'denials/' + d.id); go(); }); }, 'bad'),
+    submit: async f => {
+      await api(d ? 'PUT' : 'POST', d ? 'denials/' + d.id : 'denials', { user: p.id, from: f.get('from'), to: f.get('to') || null, comment: f.get('comment') });
+      go();
+    },
+  });
+}
+
+/** The bonuses of one person in the period, and what can be done about them. */
+function bonusList(p, people) {
+  const line = b => h('div', { class: 'bonus' + (b.denied ? ' denied' : '') },
+    h('span', { class: 'num' }, fmt(b.date, { day: 'numeric', month: 'short' })),
+    h('div', null, h('div', null, (b.times > 1 ? `${b.times} × ` : '') + b.comment), b.denied ? h('small', { class: 'over' }, `Denied: ${b.denied}`) : b.by && h('small', { class: 'soft' }, `Given by ${b.by}`)),
+    h('span', { class: 'num amount' }, money(b.amount)),
+    b.id && btn('Edit', () => bonusBox(people, p.id, b)));
+  return h('div', { class: 'bonuses' }, p.bonuses.length > 0 && h('h3', null, 'Bonuses'), p.bonuses.map(line),
+    p.denials.map(d => h('div', { class: 'bonus' }, h('span', { class: 'tag no' }, 'No bonuses'),
+      h('div', null, h('div', null, d.comment), h('small', { class: 'soft' }, `${d.to ? period(d.from, d.to) : `From ${period(d.from, d.from)} until further notice`}, by ${d.by}`)),
+      btn('Change', () => denialBox(p, d)))),
+    h('div', { class: 'row' }, btn('Give a bonus', () => bonusBox(people, p.id)), !p.denials.some(d => !d.to) && btn('Deny bonuses', () => denialBox(p))));
+}
+
+/** An automatic bonus; `i` is its place in the list, or -1 for a new one. */
+function ruleBox(i) {
+  const all = S.settings.bonus;
+  const r = all.rules[i];
+  const save = async rules => { await api('PUT', 'bonus-settings', { ...all, rules }); await start(); };
+  dialog({
+    title: r ? 'Edit automatic bonus' : 'Add automatic bonus', action: r ? 'Save' : 'Add bonus',
+    body: [
+      h('div', { class: 'pair' }, field('After every … hours of work', h('input', { type: 'number', name: 'hours', min: 1, max: 10000, step: 'any', required: true, value: r ? String(r.minutes / 60) : '' }), 'Breaks don’t count'), field(`Amount (${S.settings.currency})`, amountInput(r?.amount), 'Gross, like the wage')),
+      field('Hours left at the end of a month', select('monthly', { '': 'Carry over to the next month', yes: 'Are dropped, and counting starts again' }, r?.monthly ? 'yes' : '')),
+      h('div', { class: 'pair' }, field('First day', dateInput('from', r ? r.from : today(), { required: true }), 'Work from this day on counts'), field('Last day', dateInput('to', r?.to), 'Empty means it goes on')),
+      r && h('p', { class: 'note' }, 'Changes also apply to bonuses already reached. To keep those, enter a last day here and add a new bonus.'),
+    ],
+    extra: close => r && btn('Delete', () => { close(); confirmBox('Delete this automatic bonus?', 'Bonuses already reached with it disappear from the wages too. To keep them, enter a last day instead.', 'Delete', () => save(all.rules.filter(x => x !== r))); }, 'bad'),
+    submit: async f => {
+      const next = { minutes: Math.round(Number(f.get('hours')) * 60), amount: readAmount(f), from: f.get('from'), to: f.get('to') || null, monthly: !!f.get('monthly') };
+      await save(r ? all.rules.map(x => (x === r ? next : x)) : [...all.rules, next]);
+    },
+  });
+}
+function bonusCard() {
+  const all = S.settings.bonus;
+  const area = (name, list, placeholder) => h('textarea', { name, rows: 4, value: list.join('\n'), placeholder });
+  const lines = v => v.split('\n').map(l => l.trim()).filter(Boolean);
+  const comments = area('comments', all.comments, 'Covered a shift\nGreat customer feedback'), denials = area('denials', all.denials, 'Trial period\nMissed shifts');
+  return h('form', { class: 'card', onsubmit: e => {
+    e.preventDefault();
+    attempt(async () => { await api('PUT', 'bonus-settings', { ...all, comments: lines(comments.value), denials: lines(denials.value) }); await start(); toast('Comments saved.'); })();
+  } }, h('h2', null, 'Bonuses'),
+  h('p', { class: 'soft' }, 'Everyone gets the automatic bonuses. On the Wages page you can also give a bonus to one person, or deny someone bonuses.'),
+  all.rules.map((r, i) => h('div', { class: 'bonus' }, h('div', null, h('div', null, h('b', null, money(r.amount)), ` after every ${hrs(r.minutes / 60)} of work`),
+    h('small', { class: 'soft' }, `${r.to ? period(r.from, r.to) : `From ${period(r.from, r.from)}`}, ${r.monthly ? 'counted anew each month' : 'hours carry over'}`)), btn('Edit', () => ruleBox(i)))),
+  h('div', { class: 'row' }, btn('Add automatic bonus', () => ruleBox(-1))),
+  h('div', { class: 'pair' }, field('Ready-made comments for giving a bonus', comments, 'One per line'), field('Ready-made comments for denying bonuses', denials, 'One per line')),
+  h('div', { class: 'row' }, h('button', { class: 'btn' }, 'Save comments')));
+}
+
 // ---- Wages ----
 
 const Pay = { from: null, to: null, open: new Set() };
@@ -1159,50 +1290,114 @@ async function wagesPage() {
     h('h1', null, whole ? fmt(from, { month: 'long', year: 'numeric' }) : period(from, to))),
   h('div', { class: 'row dates' },
     pick('First day', from, v => { Pay.from = v; if (Pay.to < v) Pay.to = v; }), '–',
-    pick('Last day', to, v => { Pay.to = v; if (Pay.from > v) Pay.from = v; })));
+    pick('Last day', to, v => { Pay.to = v; if (Pay.from > v) Pay.from = v; }),
+    r.people.length > 0 && btn('Give a bonus', () => bonusBox(r.people), 'main')));
   if (!r.people.length) return [head, h('div', { class: 'empty' }, h('p', null, 'Nobody is on the schedule yet.'), h('a', { class: 'btn main', href: '#/people' }, 'Add people'))];
 
   const rate = p => [...new Set(p.shifts.map(s => s.wage))].filter(w => w != null).map(money).join(', ');
+  /** Paid hours, and below them how they come from the hours worked. */
+  const paid = (minutes, off) => [h('div', null, hrs(minutes / 60)),
+    off > 0 && h('small', { class: 'soft off-time' }, h('span', { class: 'wide' }, `${hrs((minutes + off) / 60)} `), `− ${hrs(off / 60)} break`)];
+  const taxed = r.people.some(p => p.take_home);
+  const sumNet = k => r.people.reduce((n, p) => n + (p.take_home?.[k] || 0), 0);
+  /** Tax, contributions and what is left. Phones show it all in one cell. */
+  const net = (t, gross) => taxed && [
+    h('td', { class: 'num right wide' }, t ? `− ${money(t.income_tax)}` : '–'), h('td', { class: 'num right wide' }, t ? `− ${money(t.contribution)}` : '–'),
+    h('td', { class: 'num right' }, t ? h('b', null, money(t.net)) : '–', h('div', { class: 'narrow soft end' }, `of ${money(gross)}`))];
   const count = (p, k) => p.shifts.filter(s => s.outcome === k).length;
-  const detail = p => h('td', { colspan: 6 }, h('table', { class: 'list' }, h('tbody', null, p.shifts.map(s => h('tr', null,
+  const marks = p => [
+    count(p, 'unfinished') > 0 && h('span', { class: 'tag pending' }, `${count(p, 'unfinished')} unfinished`),
+    count(p, 'absent') > 0 && h('span', { class: 'tag no' }, `${count(p, 'absent')} no attendance`),
+    p.over.length > 0 && h('span', { class: 'tag no' }, `${plural(p.over.length, 'week')} over ${hrs(p.over[0].max / 60)}`),
+    p.denials.length > 0 && h('span', { class: 'tag no' }, 'No bonuses')];
+  /** Bonuses are part of the pay, so say how much of it they are. */
+  const extra = bonus => bonus > 0 && h('small', { class: 'soft with-bonus' }, `with ${money(bonus)} bonus`);
+  const detail = p => h('td', { colspan: taxed ? 9 : 6 },
+    p.over.map(w => h('p', { class: 'over' }, `${period(w.from, addDays(w.from, 6))}: ${hrs(w.minutes / 60)} of work, ${hrs((w.minutes - w.max) / 60)} over the maximum of ${hrs(w.max / 60)}`)),
+    p.take_home && h('p', { class: 'narrow soft' }, `${money(p.pay)}${p.bonus ? ` (with ${money(p.bonus)} bonus)` : ''} − ${money(p.take_home.income_tax)} income tax − ${money(p.take_home.contribution)} contributions = ${money(p.take_home.net)}`),
+    h('table', { class: 'list' }, h('tbody', null, p.shifts.map(s => h('tr', null,
     h('td', { class: 'num' }, fmt(s.date, { weekday: 'short', day: 'numeric', month: 'short' })),
-    h('td', { class: 'num' }, `${s.start}–${s.end}`), h('td', { class: 'wage' }, s.label),
-    h('td', null, h('span', { class: 'tag ' + { completed: 'ok', unfinished: 'pending', absent: 'no' }[s.outcome] }, OUTCOMES[s.outcome])),
-    h('td', { class: 'num right' }, hrs(s.minutes / 60)), h('td', { class: 'num right' }, s.pay == null ? '–' : money(s.pay)),
-    h('td', { class: 'right' }, btn('Attendance', () => attendanceBox(s, p.name))))))));
+    h('td', { class: 'num' }, `${s.start}–${s.end}`), h('td', { class: 'wide' }, s.label),
+    h('td', null, h('span', { class: 'tag ' + { completed: 'ok wide', unfinished: 'pending', absent: 'no' }[s.outcome] }, OUTCOMES[s.outcome])),
+    h('td', { class: 'num right' }, paid(s.minutes, s.break_minutes)), h('td', { class: 'num right' }, s.pay == null ? '–' : money(s.pay)),
+    h('td', { class: 'right' }, btn('Attendance', () => attendanceBox(s, p.name))))))),
+    bonusList(p, r.people));
   const rows = p => {
     const more = h('tr', { class: 'detail', hidden: !Pay.open.has(p.id) }, detail(p));
-    const toggle = p.shifts.length > 0 && btn('Shifts', e => {
+    const toggle = btn('More', e => {
       more.hidden = !more.hidden;
       Pay.open[more.hidden ? 'delete' : 'add'](p.id);
       e.currentTarget.setAttribute('aria-expanded', String(!more.hidden));
     });
-    if (toggle) toggle.setAttribute('aria-expanded', String(!more.hidden));
+    toggle.setAttribute('aria-expanded', String(!more.hidden));
     return [h('tr', null,
-      h('td', null, who(p, p.position)),
-      h('td', null, h('div', { class: 'row' }, String(p.shifts.length),
-        count(p, 'unfinished') > 0 && h('span', { class: 'tag pending' }, `${count(p, 'unfinished')} unfinished`),
-        count(p, 'absent') > 0 && h('span', { class: 'tag no' }, `${count(p, 'absent')} no attendance`))),
-      h('td', { class: 'num right' }, hrs(p.minutes / 60)), h('td', { class: 'num right wage' }, rate(p)),
-      h('td', { class: 'num right' }, p.shifts.some(s => s.wage == null) && [h('span', { class: 'tag no' }, 'No wage set'), ' '], h('b', null, money(p.pay))),
+      h('td', null, who(p, p.position), h('div', { class: 'narrow soft' }, plural(p.shifts.length, 'shift'), marks(p), taxed && p.shifts.some(s => s.wage == null) && h('span', { class: 'tag no' }, 'No wage set'))),
+      h('td', { class: 'wide' }, h('div', { class: 'row' }, String(p.shifts.length), marks(p))),
+      h('td', { class: 'num right' }, paid(p.minutes, p.break_minutes)), h('td', { class: 'num right wide' }, rate(p)),
+      h('td', { class: 'num right' + (taxed ? ' wide' : '') }, p.shifts.some(s => s.wage == null) && [h('span', { class: 'tag no' }, 'No wage set'), ' '], h(taxed ? 'span' : 'b', null, money(p.pay)), extra(p.bonus)),
+      net(p.take_home, p.pay),
       h('td', { class: 'right' }, toggle)), more];
   };
   const sum = k => r.people.reduce((n, p) => n + p[k], 0);
+  const months = from === monthOf(from)[0] && to === monthOf(to)[1];
+  const without = taxed && r.people.some(p => !p.take_home && p.shifts.length);
   return [head, h('div', { class: 'body' },
-    h('div', { class: 'scroll' }, h('table', { class: 'list pay' },
-      h('thead', null, h('tr', null, h('th', null, 'Name'), h('th', null, 'Shifts'), h('th', { class: 'right' }, 'Hours'), h('th', { class: 'right wage' }, 'Hourly wage'), h('th', { class: 'right' }, 'Pay'), h('th'))),
+    r.old_rates.map(o => h('p', { class: 'note' }, `There are no tax rates for ${o.year} yet, so those of ${o.used} are used. `, h('a', { href: '#/settings' }, 'Enter the new rates'))),
+    taxed && !months && h('p', { class: 'note' }, 'Taxes are worked out for each calendar month, so take-home pay is only right for whole months.'),
+    h('div', { class: 'scroll' }, h('table', { class: 'list pay' + (taxed ? ' taxed' : '') },
+      h('thead', null, h('tr', null, h('th', null, 'Name'), h('th', { class: 'wide' }, 'Shifts'), h('th', { class: 'right' }, 'Paid hours'), h('th', { class: 'right wide' }, 'Hourly wage'),
+        h('th', { class: 'right' + (taxed ? ' wide' : '') }, taxed ? 'Gross pay' : 'Pay'), taxed && [h('th', { class: 'right wide' }, 'Income tax'), h('th', { class: 'right wide' }, 'Contributions'), h('th', { class: 'right' }, 'Take-home')], h('th'))),
       h('tbody', null, r.people.map(rows)),
-      h('tfoot', null, h('tr', null, h('th', null, 'Total'), h('td', null, String(r.people.reduce((n, p) => n + p.shifts.length, 0))),
-        h('td', { class: 'num right' }, hrs(sum('minutes') / 60)), h('td', { class: 'wage' }), h('td', { class: 'num right' }, h('b', null, money(sum('pay')))), h('td'))))),
+      h('tfoot', null, h('tr', null, h('th', null, 'Total'), h('td', { class: 'wide' }, String(r.people.reduce((n, p) => n + p.shifts.length, 0))),
+        h('td', { class: 'num right' }, paid(sum('minutes'), sum('break_minutes'))), h('td', { class: 'wide' }), h('td', { class: 'num right' + (taxed ? ' wide' : '') }, h('b', null, money(sum('pay'))), extra(sum('bonus'))),
+        net({ income_tax: sumNet('income_tax'), contribution: sumNet('contribution'), net: sumNet('net') }, sum('pay')), h('td'))))),
     h('p', { class: 'soft' }, 'Shifts count as completed once they have ended, unless you mark them as unfinished or no attendance. ',
       r.ahead > 0 && `${plural(r.ahead, 'shift')} in this period ${r.ahead === 1 ? 'hasn’t' : 'haven’t'} ended yet and ${r.ahead === 1 ? 'isn’t' : 'aren’t'} included. `,
-      'Pay is hours times the hourly wage, before tax, without breaks or overtime supplements.'))];
+      `A ${S.breakMinutes}-minute unpaid break is taken off every shift worked. Pay is paid hours times the hourly wage plus bonuses, without overtime supplements${taxed ? '' : ' and before tax'}. The weekly maximum is checked against whole weeks, like on the schedule.`),
+    taxed && h('p', { class: 'soft' }, 'Take-home pay is an estimate under the Hungarian rules of each year, with the reliefs entered for each person under People. It leaves out the allowances for disability and newlyweds, and the rules for working pensioners. ',
+      without && 'People without taxes are missing from the last three totals. ', r.notes.join(' ')))];
 }
 
 // ---- Settings ----
 
+/** The rules of one year; `t` holds the values to start from. */
+function ratesBox(t, action) {
+  const number = (name, value, props) => h('input', { type: 'number', name, min: 0, step: 'any', required: true, value: value == null ? '' : String(value / 100), ...props });
+  const cents = (f, name) => Math.round(Number(f.get(name)) * 100);
+  dialog({
+    title: `Hungarian tax rates for ${t.year}`, wide: true, action,
+    body: [
+      h('div', { class: 'three' }, field('Income tax (%)', number('income_tax', t.income_tax, { max: 100 })), field('Contributions (%)', number('contribution', t.contribution, { max: 100 })),
+        field('Wage tax credit (%)', number('wage_credit', t.wage_credit, { max: 100 }), '0 if there is none')),
+      h('div', { class: 'three' }, field('Minimum wage a month', number('minimum_wage', t.minimum_wage), 'The wage credit is highest here and gone at twice this'),
+        field('Tax-free under 25, up to', number('under_25', t.under_25), 'Gross pay a month'), field('Tax-free for mothers, up to', number('mothers', t.mothers, { required: false, placeholder: 'No limit' }), 'Gross pay a month')),
+      h('div', { class: 'three' }, field('Family credit, one child', number('child_1', t.children[0]), 'Off the tax each month'), field('Two children, for each', number('child_2', t.children[1])), field('Three or more, for each', number('child_3', t.children[2]))),
+      t.note && h('p', { class: 'note' }, t.note),
+    ],
+    extra: close => t.own && btn(t.built_in ? 'Back to the built-in rates' : 'Delete', attempt(async () => { await api('DELETE', 'taxes/' + t.year); close(); go(); }), t.built_in ? '' : 'bad'),
+    submit: async f => {
+      await api('PUT', 'taxes', { year: t.year, income_tax: cents(f, 'income_tax'), contribution: cents(f, 'contribution'), wage_credit: cents(f, 'wage_credit'), minimum_wage: cents(f, 'minimum_wage'),
+        under_25: cents(f, 'under_25'), mothers: f.get('mothers') === '' ? null : cents(f, 'mothers'), children: [1, 2, 3].map(n => cents(f, 'child_' + n)) });
+      go();
+    },
+  });
+}
+function ratesCard(years) {
+  const last = years[years.length - 1], thisYear = Number(today().slice(0, 4));
+  const share = n => `${n / 100}%`;
+  return h('div', { class: 'card' }, h('h2', null, 'Hungarian tax rates'),
+    h('p', { class: 'soft' }, 'The rates change about once a year. When a new year has none yet, the Wages page says so and uses the latest ones until you add them here.'),
+    last.year < thisYear && h('p', { class: 'note' }, `There are no rates for ${thisYear} yet.`),
+    h('div', { class: 'scroll' }, h('table', { class: 'list' },
+      h('thead', null, h('tr', null, ['Year', 'Income tax', 'Contributions', 'Wage credit', 'Minimum wage', ''].map(t => h('th', null, t)))),
+      h('tbody', null, years.map(t => h('tr', null, h('td', null, h('b', null, String(t.year)), ' ', h('span', { class: 'tag ' + (t.note ? 'pending' : 'ok') }, t.own ? 'Yours' : t.note ? 'To be checked' : 'Built in')),
+        h('td', { class: 'num' }, share(t.income_tax)), h('td', { class: 'num' }, share(t.contribution)), h('td', { class: 'num' }, t.wage_credit ? share(t.wage_credit) : '–'), h('td', { class: 'num' }, money(t.minimum_wage)),
+        h('td', { class: 'right' }, btn('View or change', () => ratesBox(t, 'Save rates')))))))),
+    h('div', { class: 'row' }, btn(`Add ${last.year + 1}`, () => ratesBox({ ...last, year: last.year + 1, own: false, built_in: false, note: null }, 'Add rates'))));
+}
+
 async function settingsPage() {
-  const log = await api('GET', 'mail-log');
+  const [log, taxes] = await Promise.all([api('GET', 'mail-log'), api('GET', 'taxes')]);
   const s = S.settings;
   const types = h('div', { class: 'field' });
   const addType = t => types.append(h('div', { class: 'tpl' },
@@ -1221,16 +1416,17 @@ async function settingsPage() {
     e.preventDefault();
     attempt(async () => {
       const templates = [...types.children].map(r => { const [name, start, end, color] = [...r.querySelectorAll('input, select')].map(i => i.value); return { name, start, end, color: Number(color) }; });
-      await api('PUT', 'settings', { org: form.elements.org.value, domain: form.elements.domain.value, templates, max_minutes: readMax(new FormData(form)), wage: wage.read(), currency: form.elements.currency.value.trim().toUpperCase() });
+      await api('PUT', 'settings', { org: form.elements.org.value, domain: form.elements.domain.value, templates, max_minutes: readMax(new FormData(form)), wage: wage.read(), currency: form.elements.currency.value.trim().toUpperCase(), country: form.elements.country.value });
       await start();
       toast('Settings saved.');
     })();
   } },
   h('div', { class: 'pair' }, field('Company name', text('org', s.org, { required: true, maxlength: 60 })),
     field('Mail domain', text('domain', s.domain, { required: true }), 'After a change, addresses with the old domain keep working.')),
-  h('div', { class: 'three' }, maxField(s.max_minutes, 'For everyone without their own'), wage.input,
+  h('div', { class: 'three' }, maxField(s.max_minutes, 'For everyone without their own. Breaks don’t count.'), wage.input,
     field('Currency', text('currency', s.currency, { required: true, maxlength: 3, pattern: '[A-Za-z]{3}', title: 'Three letters, such as HUF or EUR' }), 'Three letters, such as HUF or EUR')),
   wage.more,
+  field('Take-home pay', select('country', COUNTRIES, s.country), 'Shows an estimate after income tax and contributions on the Wages page. You can choose differently for one person under People.'),
   h('div', { class: 'field' }, h('span', null, 'Shift types'), types),
   h('div', { class: 'row' }, btn('Add shift type', () => addType({ name: '', start: '08:00', end: '16:00', color: 0 })), h('button', { class: 'btn main' }, 'Save settings')));
 
@@ -1244,6 +1440,8 @@ async function settingsPage() {
   };
   show(log);
   return [pageHead('Settings'), h('div', { class: 'body' }, form,
+    bonusCard(),
+    taxes.used && s.currency === 'HUF' && ratesCard(taxes.years),
     h('div', { class: 'card' }, h('h2', null, 'Sending from devices and mail programs'),
       S.smtp === 'off' ? h('p', null, 'SMTP is turned off.') : h('p', null, `Printers, scripts and mail programs can deliver to local addresses over SMTP. It listens on ${S.smtp}, without encryption. Sending from a local address needs that person’s username and password.`)),
     h('h2', null, 'Mail log'),

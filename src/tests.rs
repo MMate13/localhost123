@@ -1,10 +1,12 @@
 //! Tests of the rules that matter most, against a real database file.
 use crate::auth::*;
+use crate::bonuses::{self, BonusInput, DenialInput};
 use crate::error::Res;
 use crate::groups::{self, GroupInput};
 use crate::mail::{self, Action, Draft};
 use crate::schedule::*;
 use crate::store::*;
+use crate::taxes::{self, take_home};
 use crate::util::{day_number, minutes};
 use crate::wages::{self, Mark, RateInput, Report};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -32,6 +34,7 @@ fn input(username: &str, admin: bool) -> UserInput {
         max_minutes: None,
         wage: None,
         groups: None,
+        tax: None,
     }
 }
 
@@ -43,7 +46,7 @@ fn site() -> (Site, User, User, User) {
     let store = Store::open(&dir.join("t.redb")).unwrap();
     let (a, b, c) = store
         .write(|tx| {
-            tx.put_named("settings", &Settings { org: "Test".into(), domain: "test.lan".into(), old_domains: vec!["old.lan".into()], templates: vec![], max_minutes: None, wages: vec![], currency: "HUF".into() })?;
+            tx.put_named("settings", &Settings { org: "Test".into(), domain: "test.lan".into(), old_domains: vec!["old.lan".into()], templates: vec![], max_minutes: None, wages: vec![], currency: "HUF".into(), country: Country::None, tax_years: vec![], bonus: Default::default() })?;
             Ok((
                 create_user(tx, input("boss", true), String::new(), false)?,
                 create_user(tx, input("anna", false), String::new(), false)?,
@@ -352,6 +355,7 @@ fn records_from_before_wages_still_open() {
     assert_eq!((s.outcome, s.worked), (Outcome::Completed, 0));
     let s: Settings = serde_json::from_str(r#"{"org":"A","domain":"a.lan","old_domains":[],"templates":[]}"#).unwrap();
     assert_eq!((s.max_minutes, s.wages.len(), s.currency.as_str()), (None, 0, "HUF"));
+    assert_eq!((s.country, u.tax, s.bonus), (Country::None, TaxProfile::default(), BonusSettings::default()));
 }
 
 #[test]
@@ -372,19 +376,37 @@ fn only_ended_shifts_are_paid_according_to_attendance() {
     assert_eq!(status(mark(1, Outcome::Absent, 0, now)), 404);
 
     let r = june(&s, now);
-    assert_eq!((paid(&r, &anna), r.ahead), ((480 + 150, 1_200_000 + 375_000), 1), "the night shift has a minute to go");
-    assert_eq!(paid(&june(&s, now + 1), &anna).0, 480 + 150 + 480);
-    assert_eq!((paid(&r, &ben), r.people.iter().find(|p| p.id == ben.id).unwrap().shifts[0].pay), ((480, 0), None), "no wage is not a wage of zero");
+    assert_eq!((paid(&r, &anna), r.ahead), ((450 + 120, 1_125_000 + 300_000), 1), "the night shift has a minute to go");
+    assert_eq!(paid(&june(&s, now + 1), &anna).0, 450 + 120 + 450);
+    assert_eq!((paid(&r, &ben), r.people.iter().find(|p| p.id == ben.id).unwrap().shifts[0].pay), ((450, 0), None), "no wage is not a wage of zero");
     mark(missed, Outcome::Completed, 0, now).unwrap();
-    assert_eq!(paid(&june(&s, now), &anna).0, 480 + 150 + 480);
+    assert_eq!(paid(&june(&s, now), &anna).0, 450 + 120 + 450);
+}
+
+#[test]
+fn every_shift_worked_loses_half_an_hour() {
+    let (s, _, anna, ben) = site();
+    s.store.write(|tx| update_user(tx, anna.id, UserInput { wage: wage(None, Some(100_000)), max_minutes: Some(40 * 60), ..input("anna", false) })).unwrap();
+    for d in 1..=5 {
+        plan_shift(&s, &anna, &format!("2026-06-0{d}"), "08:00", "16:00");
+    }
+    let now = at("2026-07-01", "00:00");
+    let row = |u: &User| june(&s, now).people.into_iter().find(|p| p.id == u.id).unwrap();
+    let r = row(&anna);
+    assert_eq!((r.break_minutes, r.minutes, r.pay), (5 * 30, 5 * 480 - 5 * 30, 3_750_000), "half an hour each");
+    s.store.write(|tx| wages::mark(tx, r.shifts[0].shift.id, Mark { outcome: Outcome::Absent, worked: 0 }, now)).unwrap();
+    s.store.write(|tx| wages::mark(tx, r.shifts[1].shift.id, Mark { outcome: Outcome::Unfinished, worked: 20 }, now)).unwrap();
+    let r = row(&anna);
+    assert_eq!(r.shifts.iter().map(|x| (x.break_minutes, x.minutes)).collect::<Vec<_>>(), [(0, 0), (20, 0), (30, 450), (30, 450), (30, 450)], "never less than nothing");
+    assert_eq!((row(&ben).break_minutes, row(&ben).pay), (0, 0));
 }
 
 #[test]
 fn a_raise_leaves_earlier_pay_alone() {
     let (s, _, anna, ben) = site();
     for u in [&anna, &ben] {
-        plan_shift(&s, u, "2026-06-01", "08:00", "09:00");
-        plan_shift(&s, u, "2026-06-10", "08:00", "09:00");
+        plan_shift(&s, u, "2026-06-01", "08:00", "09:30");
+        plan_shift(&s, u, "2026-06-10", "08:00", "09:30");
     }
     let base = |w| s.store.write(|tx| { let mut x = tx.settings()?; wages::set_rate(&mut x.wages, w)?; tx.put_named("settings", &x) }).unwrap();
     let own = |w| s.store.write(|tx| update_user(tx, anna.id, UserInput { wage: w, ..input("anna", false) })).unwrap();
@@ -411,18 +433,104 @@ fn going_over_the_maximum_needs_confirmation() {
     s.store.write(|tx| update_user(tx, ben.id, UserInput { max_minutes: Some(8 * 60), ..input("ben", false) })).unwrap();
     let add = |i, edit| s.store.write(|tx| save_shift(tx, i, edit));
     let week = ["2026-06-01", "2026-06-02", "2026-06-03", "2026-06-04", "2026-06-05"];
-    add(shift(anna.id, &week, "08:00", "16:00"), None).unwrap();
-    let e = add(shift(anna.id, &["2026-06-07"], "08:00", "09:00"), None).unwrap_err();
+    add(shift(anna.id, &week, "08:00", "16:30"), None).expect("42.5 hours at work are 40 without the breaks");
+    let e = add(shift(anna.id, &["2026-06-07"], "08:00", "09:30"), None).unwrap_err();
     assert!(e.confirm && e.msg.contains("41 h") && e.msg.contains("40 h"), "{}", e.msg);
     add(shift(anna.id, &["2026-06-08"], "08:00", "16:00"), None).expect("Monday starts a new week");
-    assert!(add(shift(ben.id, &["2026-06-01"], "08:00", "16:30"), None).unwrap_err().confirm, "one's own maximum comes first");
+    assert!(add(shift(ben.id, &["2026-06-01"], "08:00", "17:00"), None).unwrap_err().confirm, "one's own maximum comes first");
     add(ShiftInput { over_max: true, ..shift(anna.id, &["2026-06-07"], "08:00", "10:00") }, None).unwrap();
     let id = s.store.read(|tx| tx.all::<Shift>(SHIFTS)).unwrap().iter().find(|x| x.date == "2026-06-07").unwrap().id;
-    add(shift(anna.id, &["2026-06-07"], "08:00", "09:00"), Some(id)).expect("shortening a shift is no reason to ask");
+    add(shift(anna.id, &["2026-06-07"], "08:00", "09:30"), Some(id)).expect("shortening a shift is no reason to ask");
     assert_eq!(status(s.store.write(|tx| update_user(tx, ben.id, UserInput { max_minutes: Some(10_081), ..input("ben", false) }))), 400);
     // Copying keeps to the maximum: 41 hours don't fit, so the last shift stays behind.
     let r = s.store.write(|tx| copy_week(tx, "2026-06-01", "2026-06-15")).unwrap();
     assert_eq!((r.copied, r.skipped.len()), (5, 1));
+    // The wages show the same week, even if only a part of it is in the period.
+    let over = |from: &str, to: &str| s.store.read(|tx| wages::report(tx, from, to, at("2026-07-01", "00:00"))).unwrap().people.into_iter().find(|p| p.id == anna.id).unwrap().over;
+    assert_eq!(over("2026-06-03", "2026-06-20"), [wages::LongWeek { from: "2026-06-01".into(), minutes: 41 * 60, max: 40 * 60 }]);
+    assert_eq!(over("2026-06-08", "2026-06-20"), []);
+}
+
+/// Net pay in forints for one month's gross.
+fn net(gross: u64, p: &TaxProfile, month: &str) -> u64 {
+    let s: Settings = serde_json::from_str(r#"{"org":"A","domain":"a.lan","old_domains":[],"templates":[]}"#).unwrap();
+    let years = taxes::years(&s);
+    let t = take_home(gross * 100, p, month, taxes::rules(&years, month[..4].parse().unwrap()));
+    assert_eq!(t.income_tax + t.contribution + t.net, gross * 100);
+    assert_eq!(t.net % 100, 0, "whole forints");
+    t.net / 100
+}
+
+#[test]
+fn hungarian_take_home_pay_matches_published_tables() {
+    let none = TaxProfile::default();
+    for (gross, want) in [(322_800, 214_662), (373_200, 248_178), (347_000, 230_755), (396_000, 263_340), (500_000, 332_500), (600_000, 399_000)] {
+        assert_eq!(net(gross, &none, "2026-12"), want, "2026, {gross}");
+    }
+    let table = [
+        (347_000, 251_575), (350_000, 253_390), (380_000, 271_540), (396_000, 281_220), (400_000, 283_640), (405_000, 286_665), (450_000, 313_890),
+        (500_000, 344_140), (555_000, 377_415), (600_000, 404_640), (650_000, 434_890), (690_000, 459_090), (694_000, 461_510), (700_000, 465_500),
+    ];
+    for (gross, want) in table {
+        assert_eq!(net(gross, &none, "2027-01"), want, "2027, {gross}");
+    }
+    assert_eq!(net(200_000, &none, "2027-01"), 200_000 - 37_000 - 18_000, "below the minimum wage: 6% of the wage");
+    assert_eq!(net(0, &none, "2027-01"), 0);
+}
+
+#[test]
+fn reliefs_lower_the_tax_and_then_the_contributions() {
+    let kids = |children| TaxProfile { children, ..Default::default() };
+    assert_eq!(net(500_000, &kids(1), "2027-01"), 500_000 - 43_360 - 92_500);
+    assert_eq!(net(600_000, &kids(2), "2027-01"), 600_000 - 4_360 - 111_000);
+    assert_eq!(net(600_000, &kids(3), "2027-01"), 600_000, "198 000 covers all of the tax and the contributions");
+    assert_eq!(net(347_000, &kids(1), "2027-01"), 347_000 - 11_230 - 64_195);
+    assert_eq!(net(300_000, &kids(2), "2026-12"), 300_000 - (55_500 - (79_998 - 45_000)), "the rest comes off the contributions");
+    let young = TaxProfile { turns_25: Some("2027-03".into()), ..Default::default() };
+    assert_eq!(net(800_000, &young, "2027-03"), 800_000 - 4_758 - 148_000, "the month of the birthday still counts");
+    assert_eq!(net(347_000, &young, "2027-01"), 347_000 - 64_195);
+    assert_eq!(net(800_000, &young, "2027-04"), 800_000 - 120_000 - 148_000);
+    assert_eq!(net(700_000, &young, "2026-12"), 700_000 - 129_500);
+    let mother = TaxProfile { mother: true, ..Default::default() };
+    assert_eq!(net(1_200_000, &mother, "2026-12"), 1_200_000 - 222_000, "no limit in 2026");
+    assert_eq!(net(1_200_000, &mother, "2027-01"), 1_200_000 - 30_000 - 222_000);
+}
+
+#[test]
+fn take_home_pay_is_worked_out_month_by_month() {
+    let (s, _, anna, ben) = site();
+    let set = |f: &dyn Fn(&mut Settings)| s.store.write(|tx| { let mut x = tx.settings()?; f(&mut x); tx.put_named("settings", &x) }).unwrap();
+    set(&|x| wages::set_rate(&mut x.wages, RateInput { from: None, wage: Some(1_000_000) }).unwrap());
+    for d in ["2026-12-30", "2026-12-31", "2027-01-04", "2028-01-03"] {
+        plan_shift(&s, &anna, d, "08:00", "18:30");
+        plan_shift(&s, &ben, d, "08:00", "18:30");
+    }
+    let r = |from: &str, to: &str| s.store.read(|tx| wages::report(tx, from, to, at("2028-02-01", "00:00"))).unwrap();
+    let of = |r: &Report, u: &User| r.people.iter().find(|p| p.id == u.id).unwrap().take_home;
+    assert_eq!(of(&r("2026-12-01", "2027-01-31"), &anna), None, "off unless chosen");
+    set(&|x| x.country = Country::Hungary);
+    s.store.write(|tx| update_user(tx, ben.id, UserInput { tax: Some(TaxProfile { country: Some(Country::None), ..Default::default() }), ..input("ben", false) })).unwrap();
+    let x = r("2026-12-01", "2027-01-31");
+    // 200 000 in December, and 100 000 in January with 6 000 of wage credit.
+    let t = of(&x, &anna).unwrap();
+    assert_eq!((t.income_tax, t.contribution, t.net), (3_900_000, 5_550_000, 20_550_000));
+    assert_eq!((of(&x, &ben), x.old_rates.len(), x.notes.len()), (None, 0, 1));
+    let x = r("2028-01-01", "2028-01-31");
+    assert_eq!(x.old_rates, [wages::OldRates { year: 2028, used: 2027 }], "a reminder that the year has no rates yet");
+
+    let mut y = s.store.read(|tx| Ok(taxes::years(&tx.settings()?))).unwrap().pop().unwrap();
+    (y.year, y.income_tax, y.wage_credit) = (2028, 1000, 0);
+    let save = |y: &TaxYear| s.store.write(|tx| taxes::save_year(tx, y.clone()));
+    save(&y).unwrap();
+    let x = r("2028-01-01", "2028-01-31");
+    assert_eq!((x.old_rates.len(), x.notes.len(), of(&x, &anna).unwrap().income_tax), (0, 0, 1_000_000));
+    assert_eq!(status(save(&TaxYear { income_tax: 9_000, ..y.clone() })), 400);
+    assert_eq!(status(save(&TaxYear { year: 2025, ..y.clone() })), 400);
+    s.store.write(|tx| taxes::reset_year(tx, 2028)).unwrap();
+    assert_eq!(r("2028-01-01", "2028-01-31").old_rates.len(), 1);
+    set(&|x| x.currency = "EUR".into());
+    assert_eq!(of(&r("2026-12-01", "2026-12-31"), &anna), None, "forint rules don't fit euros");
+    assert_eq!(status(s.store.write(|tx| update_user(tx, ben.id, UserInput { tax: Some(TaxProfile { turns_25: Some("2027-13".into()), ..Default::default() }), ..input("ben", false) }))), 400);
 }
 
 #[test]
@@ -500,4 +608,96 @@ fn membership_follows_the_person() {
     assert_eq!(members(), [vec![ben.id, new.id], vec![anna.id, new.id]]);
     s.store.write(|tx| delete_user(tx, ben.id)).unwrap();
     assert_eq!(members()[0], [new.id]);
+}
+
+fn rule(hours: u32, amount: u64, from: &str) -> BonusRule {
+    BonusRule { minutes: hours * 60, amount, from: from.into(), to: None, monthly: false }
+}
+fn set_rules(s: &Site, rules: Vec<BonusRule>) -> Res<()> {
+    s.store.write(|tx| bonuses::save_settings(tx, BonusSettings { rules, ..Default::default() }))
+}
+
+#[test]
+fn a_bonus_comes_after_every_so_many_hours() {
+    let (s, _, anna, ben) = site();
+    // 8 hours of work each: six in May, four in June.
+    for d in ["05-25", "05-26", "05-27", "05-28", "05-29", "05-30", "06-01", "06-02", "06-03", "06-04"] {
+        plan_shift(&s, &anna, &format!("2026-{d}"), "08:00", "16:30");
+    }
+    let report = |from: &str, to: &str, now: &str| {
+        let r = s.store.read(|tx| wages::report(tx, from, to, at(now, "00:00"))).unwrap();
+        let p = r.people.into_iter().find(|p| p.id == anna.id).unwrap();
+        (p.bonuses.iter().map(|b| (b.date.clone(), b.times)).collect::<Vec<_>>(), p.bonus, p.pay)
+    };
+    let june = || report("2026-06-01", "2026-06-30", "2026-07-01");
+    assert_eq!(june(), (vec![], 0, 0));
+    set_rules(&s, vec![rule(20, 500, "2026-05-01")]).unwrap();
+    assert_eq!(report("2026-05-01", "2026-05-31", "2026-07-01"), (vec![("2026-05-29".into(), 2)], 1000, 1000), "48 hours: at 20 and 40");
+    assert_eq!(june(), (vec![("2026-06-04".into(), 2)], 1000, 1000), "8 hours were carried over: at 60 and 80");
+    assert_eq!(report("2026-06-01", "2026-06-30", "2026-06-04").1, 500, "work that hasn't ended doesn't count");
+    set_rules(&s, vec![BonusRule { monthly: true, ..rule(20, 500, "2026-05-01") }]).unwrap();
+    assert_eq!(june().1, 500, "32 hours in June alone");
+    set_rules(&s, vec![rule(20, 500, "2026-06-02")]).unwrap();
+    assert_eq!(june().1, 500, "only from the first day on");
+    set_rules(&s, vec![BonusRule { to: Some("2026-06-02".into()), ..rule(8, 500, "2026-06-01") }, rule(4, 1, "2026-06-04")]).unwrap();
+    assert_eq!(june(), (vec![("2026-06-02".into(), 2), ("2026-06-04".into(), 2)], 1002, 1002), "two at once, and a rule that ended");
+    let r = s.store.read(|tx| wages::report(tx, "2026-06-01", "2026-06-30", at("2026-07-01", "00:00"))).unwrap();
+    assert_eq!(paid(&r, &ben).1, 0);
+    assert_eq!(status(set_rules(&s, vec![rule(0, 500, "2026-06-01")])), 400);
+    assert_eq!(status(set_rules(&s, vec![rule(1, 0, "2026-06-01")])), 400);
+    assert_eq!(status(set_rules(&s, vec![BonusRule { to: Some("2026-05-31".into()), ..rule(1, 1, "2026-06-01") }])), 400);
+}
+
+#[test]
+fn bonuses_by_hand_need_a_comment_and_can_be_denied() {
+    let (s, boss, anna, ben) = site();
+    for d in ["2026-06-01", "2026-06-02", "2026-06-03"] {
+        plan_shift(&s, &anna, d, "08:00", "16:30");
+    }
+    s.store.write(|tx| { let mut x = tx.settings()?; x.country = Country::Hungary; wages::set_rate(&mut x.wages, RateInput { from: None, wage: Some(100_000) })?; tx.put_named("settings", &x) }).unwrap();
+    let give = |u: &User, date: &str, amount, comment: &str, edit| s.store.write(|tx| bonuses::save(tx, &boss, BonusInput { user: u.id, date: date.into(), amount, comment: comment.into() }, edit));
+    let deny = |from: &str, to: Option<&str>, comment: &str, edit| s.store.write(|tx| bonuses::deny(tx, &boss, DenialInput { user: anna.id, from: from.into(), to: to.map(Into::into), comment: comment.into() }, edit));
+    let row = |u: &User| june(&s, at("2026-07-01", "00:00")).people.into_iter().find(|p| p.id == u.id).unwrap();
+    assert_eq!(status(give(&anna, "2026-06-10", 1_000_000, "  ", None)), 400, "the comment is required");
+    assert_eq!(status(give(&anna, "2026-06-10", 0, "Zero", None)), 400);
+    give(&anna, "2026-06-10", 1_000_000, "Helped out", None).unwrap();
+    give(&ben, "2026-06-20", 200_000, "No shifts at all", None).unwrap();
+    give(&ben, "2026-07-01", 200_000, "Next month", None).unwrap();
+    let a = row(&anna);
+    assert_eq!((a.pay, a.bonus, a.bonuses[0].comment.as_str(), a.bonuses[0].by.as_str()), (3_400_000, 1_000_000, "Helped out", "BOSS"));
+    assert_eq!(a.take_home.unwrap().income_tax, 510_000, "a bonus is taxed like the wage");
+    assert_eq!((row(&ben).pay, row(&ben).take_home.unwrap().net), (200_000, 133_000));
+    let id = a.bonuses[0].id;
+    give(&anna, "2026-06-11", 500_000, "Corrected", id).unwrap();
+    assert_eq!((row(&anna).bonus, row(&anna).bonuses.len()), (500_000, 1));
+    assert_eq!(status(give(&anna, "2026-06-11", 1, "x", Some(999))), 404);
+
+    // Denied from the second day on: the automatic bonus of the first day stays.
+    set_rules(&s, vec![rule(8, 10_000, "2026-06-01")]).unwrap();
+    assert_eq!(row(&anna).bonus, 530_000);
+    assert_eq!(status(deny("2026-06-02", None, "", None)), 400, "the comment is required");
+    deny("2026-06-02", None, "Too many absences", None).unwrap();
+    let a = row(&anna);
+    assert_eq!((a.bonus, a.pay, a.denials.len()), (10_000, 2_410_000, 1));
+    assert_eq!(a.bonuses.iter().map(|b| (b.times, b.denied.is_some())).collect::<Vec<_>>(), [(1, false), (2, true), (1, true)]);
+    assert_eq!(row(&ben).bonus, 200_000, "nobody else is affected");
+    let e = give(&anna, "2026-06-20", 1, "Sneaky", None).unwrap_err();
+    assert!(e.status == 409 && e.msg.contains("Too many absences"));
+    assert_eq!(status(deny("2026-07-01", None, "Again", None)), 409, "it already runs until further notice");
+    let id = a.denials[0].id;
+    deny("2026-06-02", Some("2026-06-02"), "Too many absences", Some(id)).unwrap();
+    assert_eq!(row(&anna).bonus, 520_000, "only one day is lost");
+    deny("2026-07-01", None, "Again", None).unwrap();
+    assert_eq!(row(&anna).denials.len(), 1, "July's is not June's business");
+    s.store.write(|tx| delete_user(tx, anna.id)).unwrap();
+    assert_eq!(s.store.read(|tx| Ok((tx.all::<Bonus>(BONUSES)?.len(), tx.all::<Denial>(DENIALS)?.len()))).unwrap(), (2, 0));
+}
+
+#[test]
+fn ready_made_comments_are_tidied() {
+    let (s, ..) = site();
+    let list = |l: &[&str]| l.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    s.store.write(|tx| bonuses::save_settings(tx, BonusSettings { rules: vec![], comments: list(&[" Great work ", "", "Great work", "Covered a shift"]), denials: list(&["Late\tagain"]) })).unwrap();
+    let b = s.store.read(|tx| tx.settings()).unwrap().bonus;
+    assert_eq!((b.comments, b.denials), (list(&["Great work", "Covered a shift"]), list(&["Late again"])));
 }

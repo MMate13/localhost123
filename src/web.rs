@@ -1,10 +1,12 @@
 //! The web interface: static files and the JSON API behind them.
 use crate::auth::{self, UserInput, SESSION_DAYS};
+use crate::bonuses::{self, BonusInput, DenialInput};
 use crate::error::{fail, Error, Res};
 use crate::groups::{self, GroupInput};
 use crate::mail::{self, Action, Draft, Envelope};
 use crate::schedule::{self, Decision, HolidayInput, ShiftInput};
 use crate::store::*;
+use crate::taxes;
 use crate::util::{local_now, minutes, required};
 use crate::wages::{self, Mark, RateInput};
 use crate::App;
@@ -55,6 +57,13 @@ pub fn router(app: App) -> Router {
         .route("/api/holidays/{id}", delete(cancel_holiday))
         .route("/api/wages", get(pay))
         .route("/api/settings", put(save_settings))
+        .route("/api/bonus-settings", put(save_bonus_settings))
+        .route("/api/bonuses", post(add_bonus))
+        .route("/api/bonuses/{id}", put(edit_bonus).delete(remove_bonus))
+        .route("/api/denials", post(add_denial))
+        .route("/api/denials/{id}", put(edit_denial).delete(remove_denial))
+        .route("/api/taxes", get(tax_years).put(save_tax_year))
+        .route("/api/taxes/{year}", delete(reset_tax_year))
         .route("/api/mail-log", get(mail_log))
         .route("/api/{*rest}", get(|| async { fail(404, "Not found.") }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_bytes!("../web/app.js")) }))
@@ -193,11 +202,12 @@ async fn state(State(app): State<App>, headers: HeaderMap) -> Res<Json<Value>> {
             };
             if !user.as_ref().is_some_and(|u| u.admin) {
                 s.wages.clear();
+                s.bonus = Default::default();
             }
             Ok(match user {
                 Some(u) => json!({
                     "me": me_json(tx, &u)?, "settings": s, "smtp": a.smtp.to_string(),
-                    "kinds": schedule::KINDS, "max_upload": mail::MAX_UPLOAD,
+                    "kinds": schedule::KINDS, "break_minutes": wages::BREAK, "max_upload": mail::MAX_UPLOAD,
                 }),
                 None => json!({ "settings": { "org": s.org } }),
             })
@@ -237,6 +247,9 @@ async fn setup(State(app): State<App>, Json(b): Json<Setup>) -> Res<Response> {
                 max_minutes: None,
                 wages: vec![],
                 currency: default_currency(),
+                country: Country::None,
+                tax_years: vec![],
+                bonus: Default::default(),
             };
             tx.put_named("settings", &settings)?;
             let admin = UserInput {
@@ -251,6 +264,7 @@ async fn setup(State(app): State<App>, Json(b): Json<Setup>) -> Res<Response> {
                 max_minutes: None,
                 wage: None,
                 groups: None,
+                tax: None,
             };
             let u = auth::create_user(tx, admin, hash, false)?;
             println!("Setup completed; administrator “{}” created.", u.username);
@@ -345,6 +359,7 @@ async fn users(State(app): State<App>, _: Admin) -> Res<Json<Vec<Value>>> {
                     j["created"] = u.created.into();
                     j["max_minutes"] = json!(u.max_minutes);
                     j["wages"] = json!(u.wages);
+                    j["tax"] = json!(u.tax);
                     Ok(j)
                 })
                 .collect()
@@ -635,6 +650,8 @@ struct SettingsInput {
     /// A new default hourly wage; None leaves it as it is.
     wage: Option<RateInput>,
     currency: String,
+    #[serde(default)]
+    country: Country,
 }
 
 async fn save_settings(State(app): State<App>, _: Admin, Json(b): Json<SettingsInput>) -> Done {
@@ -655,7 +672,11 @@ async fn save_settings(State(app): State<App>, _: Admin, Json(b): Json<SettingsI
             if b.currency.len() != 3 || !b.currency.bytes().all(|c| c.is_ascii_uppercase()) {
                 return Err(fail(400, "The currency is a three-letter code such as HUF or EUR."));
             }
+            if b.country == Country::Hungary && b.currency != "HUF" {
+                return Err(fail(400, "Hungarian taxes are worked out in forints. Set the currency to HUF, or turn off take-home pay."));
+            }
             s.currency = b.currency;
+            s.country = b.country;
             s.templates = b.templates;
             s.templates.truncate(20);
             for t in &mut s.templates {
@@ -670,6 +691,38 @@ async fn save_settings(State(app): State<App>, _: Admin, Json(b): Json<SettingsI
         Ok(done())
     })
     .await
+}
+
+async fn save_bonus_settings(State(app): State<App>, _: Admin, Json(b): Json<BonusSettings>) -> Done {
+    reply(app, move |a| a.store.write(|tx| bonuses::save_settings(tx, b)).map(|_| done())).await
+}
+async fn add_bonus(State(app): State<App>, Admin(u): Admin, Json(b): Json<BonusInput>) -> Done {
+    reply(app, move |a| a.store.write(|tx| bonuses::save(tx, &u, b, None)).map(|_| done())).await
+}
+async fn edit_bonus(State(app): State<App>, Admin(u): Admin, Path(id): Path<u64>, Json(b): Json<BonusInput>) -> Done {
+    reply(app, move |a| a.store.write(|tx| bonuses::save(tx, &u, b, Some(id))).map(|_| done())).await
+}
+async fn remove_bonus(State(app): State<App>, _: Admin, Path(id): Path<u64>) -> Done {
+    reply(app, move |a| a.store.write(|tx| tx.del(BONUSES, id)).map(|_| done())).await
+}
+async fn add_denial(State(app): State<App>, Admin(u): Admin, Json(b): Json<DenialInput>) -> Done {
+    reply(app, move |a| a.store.write(|tx| bonuses::deny(tx, &u, b, None)).map(|_| done())).await
+}
+async fn edit_denial(State(app): State<App>, Admin(u): Admin, Path(id): Path<u64>, Json(b): Json<DenialInput>) -> Done {
+    reply(app, move |a| a.store.write(|tx| bonuses::deny(tx, &u, b, Some(id))).map(|_| done())).await
+}
+async fn remove_denial(State(app): State<App>, _: Admin, Path(id): Path<u64>) -> Done {
+    reply(app, move |a| a.store.write(|tx| tx.del(DENIALS, id)).map(|_| done())).await
+}
+
+async fn tax_years(State(app): State<App>, _: Admin) -> Res<Json<taxes::Overview>> {
+    reply(app, |a| a.store.read(|tx| taxes::overview(tx))).await
+}
+async fn save_tax_year(State(app): State<App>, _: Admin, Json(b): Json<TaxYear>) -> Done {
+    reply(app, move |a| a.store.write(|tx| taxes::save_year(tx, b)).map(|_| done())).await
+}
+async fn reset_tax_year(State(app): State<App>, _: Admin, Path(year): Path<i64>) -> Done {
+    reply(app, move |a| a.store.write(|tx| taxes::reset_year(tx, year)).map(|_| done())).await
 }
 
 #[derive(Deserialize)]

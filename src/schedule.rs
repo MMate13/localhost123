@@ -3,7 +3,7 @@ use crate::error::{ask, fail, Res};
 use crate::mail::notify;
 use crate::store::*;
 use crate::util::*;
-use crate::wages::worked_minutes;
+use crate::wages::paid_minutes;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -35,16 +35,16 @@ pub fn planned_minutes(s: &Shift) -> Res<i64> {
 }
 
 /// The Monday of a day's week.
-fn monday(day: i64) -> i64 {
+pub fn monday(day: i64) -> i64 {
     day - (day + 3).rem_euclid(7)
 }
 
-/// Minutes one person works in the week starting on `monday`.
+/// Minutes one person works in the week starting on `monday`, without the breaks.
 fn week_minutes(tx: &impl Tx, user: u64, monday: i64) -> Res<i64> {
-    shifts_between(tx, monday, monday + 6)?.iter().filter(|s| s.user == user).map(worked_minutes).sum()
+    shifts_between(tx, monday, monday + 6)?.iter().filter(|s| s.user == user).map(|s| Ok(paid_minutes(s)?.0)).sum()
 }
 
-fn max_minutes(tx: &impl Tx, u: &User) -> Res<Option<i64>> {
+pub fn max_minutes(tx: &impl Tx, u: &User) -> Res<Option<i64>> {
     Ok(match u.max_minutes {
         Some(m) => Some(m),
         None => tx.settings()?.max_minutes,
@@ -144,7 +144,7 @@ pub fn save_shift(tx: &impl WriteTx, input: ShiftInput, edit: Option<u64>) -> Re
         for (m, before) in weeks {
             let after = week_minutes(tx, u.id, m)?;
             if after > max && after > before {
-                return Err(ask(format!("This brings {} to {} in the week of {}. The maximum is {}.", u.name, hours_text(after), date_string(m), hours_text(max))));
+                return Err(ask(format!("This brings {} to {} in the week of {}, without breaks. The maximum is {}.", u.name, hours_text(after), date_string(m), hours_text(max))));
             }
         }
     }
@@ -174,7 +174,7 @@ pub fn copy_week(tx: &impl WriteTx, from: &str, to: &str) -> Res<Copied> {
         } else if let Some(why) = clash(tx, &u, &s.date, &s.start, &s.end, None)? {
             Some(why)
         } else {
-            let total = week_minutes(tx, u.id, monday(day))? + planned_minutes(&s)?;
+            let total = week_minutes(tx, u.id, monday(day))? + paid_minutes(&s)?.0;
             max_minutes(tx, &u)?.filter(|max| total > *max).map(|max| format!("{} would work more than {} with the shift on {}.", u.name, hours_text(max), s.date))
         };
         match why {
