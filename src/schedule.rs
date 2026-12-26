@@ -1,9 +1,11 @@
 //! Shifts and holiday requests.
-use crate::error::{fail, Res};
+use crate::error::{ask, fail, Res};
 use crate::mail::notify;
 use crate::store::*;
 use crate::util::*;
+use crate::wages::worked_minutes;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 const MAX_RANGE: i64 = 62;
 
@@ -15,17 +17,39 @@ fn days(from: &str, to: &str) -> Res<(i64, i64)> {
     Ok((a, b))
 }
 
-fn shifts_between(tx: &impl Tx, first: i64, last: i64) -> Res<Vec<Shift>> {
+pub fn shifts_between(tx: &impl Tx, first: i64, last: i64) -> Res<Vec<Shift>> {
     tx.list(SHIFTS, ((first.max(0) as u64) << 32, ((last + 1).max(0) as u64) << 32))
 }
 
 /// Start and end in minutes since 1970; an end at or before the start is the next day.
-fn span(date: &str, start: &str, end: &str) -> Res<(i64, i64)> {
+pub fn span(date: &str, start: &str, end: &str) -> Res<(i64, i64)> {
     let (day, s, e) = (day_number(date)? * 1440, minutes(start)?, minutes(end)?);
     if s == e {
         return Err(fail(400, "The shift starts and ends at the same time."));
     }
     Ok((day + s, day + if e > s { e } else { e + 1440 }))
+}
+
+pub fn planned_minutes(s: &Shift) -> Res<i64> {
+    span(&s.date, &s.start, &s.end).map(|(a, b)| b - a)
+}
+
+/// The Monday of a day's week.
+fn monday(day: i64) -> i64 {
+    day - (day + 3).rem_euclid(7)
+}
+
+/// Minutes one person works in the week starting on `monday`.
+fn week_minutes(tx: &impl Tx, user: u64, monday: i64) -> Res<i64> {
+    shifts_between(tx, monday, monday + 6)?.iter().filter(|s| s.user == user).map(worked_minutes).sum()
+}
+
+fn max_minutes(tx: &impl Tx, u: &User) -> Res<Option<i64>> {
+    Ok(match u.max_minutes {
+        Some(m) => Some(m),
+        None => tx.settings()?.max_minutes,
+    }
+    .map(i64::from))
 }
 
 #[derive(Deserialize)]
@@ -41,6 +65,9 @@ pub struct ShiftInput {
     pub note: String,
     #[serde(default)]
     pub color: u8,
+    /// Agree to go over the person's maximum weekly hours.
+    #[serde(default)]
+    pub over_max: bool,
 }
 
 /// Why this shift can't be planned, if so.
@@ -78,16 +105,28 @@ pub fn save_shift(tx: &impl WriteTx, input: ShiftInput, edit: Option<u64>) -> Re
     if input.dates.is_empty() || input.dates.len() > MAX_RANGE as usize {
         return Err(fail(400, "Pick at least one day."));
     }
-    if let Some(id) = edit {
-        if tx.raw(SHIFTS, id)?.is_none() {
-            return Err(fail(404, "That shift no longer exists."));
-        }
-        tx.del(SHIFTS, id)?;
+    let mut weeks = HashMap::new();
+    for date in &input.dates {
+        let m = monday(day_number(date)?);
+        weeks.insert(m, week_minutes(tx, u.id, m)?);
+    }
+    let old: Option<Shift> = match edit {
+        Some(id) => Some(tx.get(SHIFTS, id)?.ok_or_else(|| fail(404, "That shift no longer exists."))?),
+        None => None,
+    };
+    if let Some(s) = &old {
+        tx.del(SHIFTS, s.id)?;
     }
     for date in input.dates {
         if let Some(why) = clash(tx, &u, &date, &input.start, &input.end, None)? {
             return Err(fail(409, why));
         }
+        // An edit keeps the attendance, unless that no longer makes sense.
+        let (start, end) = span(&date, &input.start, &input.end)?;
+        let (outcome, worked) = match &old {
+            Some(s) if s.user == u.id && start <= local_now()? && (s.worked as i64) < end - start => (s.outcome, s.worked),
+            _ => Default::default(),
+        };
         insert_shift(tx, Shift {
             id: 0,
             user: u.id,
@@ -97,7 +136,17 @@ pub fn save_shift(tx: &impl WriteTx, input: ShiftInput, edit: Option<u64>) -> Re
             label: line(&input.label, 40),
             note: line(&input.note, 200),
             color: input.color % 8,
+            outcome,
+            worked,
         })?;
+    }
+    if let Some(max) = max_minutes(tx, &u)?.filter(|_| !input.over_max) {
+        for (m, before) in weeks {
+            let after = week_minutes(tx, u.id, m)?;
+            if after > max && after > before {
+                return Err(ask(format!("This brings {} to {} in the week of {}. The maximum is {}.", u.name, hours_text(after), date_string(m), hours_text(max))));
+            }
+        }
     }
     Ok(())
 }
@@ -117,11 +166,16 @@ pub fn copy_week(tx: &impl WriteTx, from: &str, to: &str) -> Res<Copied> {
     let mut out = Copied { copied: 0, skipped: vec![] };
     for mut s in shifts_between(tx, a, a + 6)? {
         let u = tx.user(s.user)?;
-        s.date = date_string(day_number(&s.date)? - a + b);
+        let day = day_number(&s.date)? - a + b;
+        s.date = date_string(day);
+        (s.outcome, s.worked) = Default::default();
         let why = if !u.active || !u.scheduled {
             Some(format!("{} is no longer on the schedule.", u.name))
+        } else if let Some(why) = clash(tx, &u, &s.date, &s.start, &s.end, None)? {
+            Some(why)
         } else {
-            clash(tx, &u, &s.date, &s.start, &s.end, None)?
+            let total = week_minutes(tx, u.id, monday(day))? + planned_minutes(&s)?;
+            max_minutes(tx, &u)?.filter(|max| total > *max).map(|max| format!("{} would work more than {} with the shift on {}.", u.name, hours_text(max), s.date))
         };
         match why {
             Some(why) => out.skipped.push(why),
@@ -151,10 +205,12 @@ pub struct Person {
     pub color: u8,
     pub active: bool,
     pub scheduled: bool,
+    /// In the schedule, for administrators and the person themselves.
+    pub max_minutes: Option<i64>,
 }
 
 pub fn person(u: User) -> Person {
-    Person { id: u.id, username: u.username, name: u.name, position: u.position, color: u.color, active: u.active, scheduled: u.scheduled }
+    Person { id: u.id, username: u.username, name: u.name, position: u.position, color: u.color, active: u.active, scheduled: u.scheduled, max_minutes: None }
 }
 
 #[derive(Serialize)]
@@ -170,6 +226,7 @@ pub struct Away {
 #[derive(Serialize)]
 pub struct Plan {
     pub people: Vec<Person>,
+    pub groups: Vec<Group>,
     pub shifts: Vec<Shift>,
     pub away: Vec<Away>,
 }
@@ -179,7 +236,11 @@ pub fn plan(tx: &impl Tx, viewer: &User, from: &str, to: &str) -> Res<Plan> {
     if b - a > MAX_RANGE {
         return Err(fail(400, "That range is too long."));
     }
-    let shifts = shifts_between(tx, a, b)?;
+    let mut shifts = shifts_between(tx, a, b)?;
+    // Attendance is between the administrators and the person.
+    for s in shifts.iter_mut().filter(|s| !viewer.admin && s.user != viewer.id) {
+        (s.outcome, s.worked) = Default::default();
+    }
     let mut away = vec![];
     for h in tx.all::<Holiday>(HOLIDAYS)? {
         let may_see_all = viewer.admin || h.user == viewer.id;
@@ -192,10 +253,13 @@ pub fn plan(tx: &impl Tx, viewer: &User, from: &str, to: &str) -> Res<Plan> {
         .all::<User>(USERS)?
         .into_iter()
         .filter(|u| (u.active && u.scheduled) || shifts.iter().any(|s| s.user == u.id))
-        .map(person)
-        .collect();
+        .map(|u| {
+            let max = if viewer.admin || u.id == viewer.id { max_minutes(tx, &u)? } else { None };
+            Ok(Person { max_minutes: max, ..person(u) })
+        })
+        .collect::<Res<_>>()?;
     people.sort_by_key(|p| p.name.to_lowercase());
-    Ok(Plan { people, shifts, away })
+    Ok(Plan { people, groups: crate::groups::list(tx)?, shifts, away })
 }
 
 pub const KINDS: [&str; 4] = ["Holiday", "Sick leave", "Unpaid leave", "Other"];

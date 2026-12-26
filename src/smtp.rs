@@ -248,7 +248,7 @@ async fn session(stream: TcpStream, peer: SocketAddr, app: App) -> Res<()> {
                     let (app, size) = (app.clone(), *size);
                     let found = tokio::task::spawn_blocking(move || {
                         app.store.read(|tx| {
-                            let users = mail::resolve(tx, &tx.settings()?, &a)?;
+                            let users = mail::resolve(tx, &tx.settings()?, &a)?.users;
                             match mail::first_full(tx, &users, size.max(1))? {
                                 Some(name) => Err(fail(507, format!("{name}'s mailbox is full"))),
                                 None => Ok(users),

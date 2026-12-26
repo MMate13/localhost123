@@ -1,10 +1,12 @@
 //! The web interface: static files and the JSON API behind them.
 use crate::auth::{self, UserInput, SESSION_DAYS};
-use crate::error::{fail, Res};
+use crate::error::{fail, Error, Res};
+use crate::groups::{self, GroupInput};
 use crate::mail::{self, Action, Draft, Envelope};
 use crate::schedule::{self, Decision, HolidayInput, ShiftInput};
 use crate::store::*;
-use crate::util::{minutes, required};
+use crate::util::{local_now, minutes, required};
+use crate::wages::{self, Mark, RateInput};
 use crate::App;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, Request, State};
 use axum::http::{header, request::Parts, HeaderMap, HeaderValue, Method};
@@ -28,8 +30,11 @@ pub fn router(app: App) -> Router {
         .route("/api/pulse", get(pulse))
         .route("/api/people", get(people))
         .route("/api/users", get(users).post(add_user))
+        .route("/api/users/bulk", post(add_users))
         .route("/api/users/{id}", put(edit_user).delete(remove_user))
         .route("/api/users/{id}/password", post(reset_password))
+        .route("/api/groups", get(group_list).post(add_group))
+        .route("/api/groups/{id}", put(edit_group).delete(remove_group))
         .route("/api/mail", get(mail_list))
         .route("/api/mail/act", post(mail_act))
         .route("/api/mail/empty-trash", post(mail_empty))
@@ -42,15 +47,18 @@ pub fn router(app: App) -> Router {
         .route("/api/plan", get(plan))
         .route("/api/shifts", post(add_shift))
         .route("/api/shifts/{id}", put(edit_shift).delete(remove_shift))
+        .route("/api/shifts/{id}/mark", post(mark_shift))
         .route("/api/shifts/copy-week", post(copy_week))
         .route("/api/shifts/clear-week", post(clear_week))
         .route("/api/holidays", get(holidays).post(add_holiday))
         .route("/api/holidays/{id}/decide", post(decide_holiday))
         .route("/api/holidays/{id}", delete(cancel_holiday))
+        .route("/api/wages", get(pay))
         .route("/api/settings", put(save_settings))
         .route("/api/mail-log", get(mail_log))
         .route("/api/{*rest}", get(|| async { fail(404, "Not found.") }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_bytes!("../web/app.js")) }))
+        .route("/dino.js", get(|| async { asset("text/javascript; charset=utf-8", include_bytes!("../web/dino.js")) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", include_bytes!("../web/style.css")) }))
         .route("/icon.svg", get(|| async { asset("image/svg+xml", include_bytes!("../web/icon.svg")) }))
         .route("/icon.png", get(|| async { asset("image/png", include_bytes!("../web/icon.png")) }))
@@ -176,13 +184,16 @@ async fn state(State(app): State<App>, headers: HeaderMap) -> Res<Json<Value>> {
     let token = token(&headers);
     reply(app, move |a| {
         a.store.read(|tx| {
-            let Some(s) = tx.named::<Settings>("settings")? else {
+            let Some(mut s) = tx.named::<Settings>("settings")? else {
                 return Ok(json!({ "setup": true }));
             };
             let user = match &token {
                 Some(t) => auth::session_user(tx, t)?,
                 None => None,
             };
+            if !user.as_ref().is_some_and(|u| u.admin) {
+                s.wages.clear();
+            }
             Ok(match user {
                 Some(u) => json!({
                     "me": me_json(tx, &u)?, "settings": s, "smtp": a.smtp.to_string(),
@@ -223,6 +234,9 @@ async fn setup(State(app): State<App>, Json(b): Json<Setup>) -> Res<Response> {
                 domain: auth::valid_domain(&b.domain)?,
                 old_domains: vec![],
                 templates: vec![t("Morning", "06:00", "14:00", 1), t("Afternoon", "14:00", "22:00", 4), t("Night", "22:00", "06:00", 6)],
+                max_minutes: None,
+                wages: vec![],
+                currency: default_currency(),
             };
             tx.put_named("settings", &settings)?;
             let admin = UserInput {
@@ -234,6 +248,9 @@ async fn setup(State(app): State<App>, Json(b): Json<Setup>) -> Res<Response> {
                 scheduled: false,
                 active: true,
                 quota: None,
+                max_minutes: None,
+                wage: None,
+                groups: None,
             };
             let u = auth::create_user(tx, admin, hash, false)?;
             println!("Setup completed; administrator “{}” created.", u.username);
@@ -326,6 +343,8 @@ async fn users(State(app): State<App>, _: Admin) -> Res<Json<Vec<Value>>> {
                     let mut j = me_json(tx, u)?;
                     j["active"] = u.active.into();
                     j["created"] = u.created.into();
+                    j["max_minutes"] = json!(u.max_minutes);
+                    j["wages"] = json!(u.wages);
                     Ok(j)
                 })
                 .collect()
@@ -345,6 +364,31 @@ async fn add_user(State(app): State<App>, _: Admin, Json(b): Json<NewUser>) -> D
     run_hashing(app, move |a| {
         let hash = auth::hash_password(&b.password)?;
         a.store.write(|tx| auth::create_user(tx, b.user, hash, true))?;
+        Ok(Json(done()))
+    })
+    .await
+}
+
+/// Adds everyone in the list, or nobody if one of them can't be added.
+async fn add_users(State(app): State<App>, _: Admin, Json(b): Json<Vec<NewUser>>) -> Done {
+    if b.is_empty() || b.len() > 200 {
+        return Err(fail(400, "Add between 1 and 200 people at a time."));
+    }
+    run_hashing(app, move |a| {
+        let about = |name: &str, e: Error| Error { msg: format!("{name}: {}", e.msg), ..e };
+        let hash = |n: &NewUser| auth::hash_password(&n.password).map_err(|e| about(&n.user.name, e));
+        // Hashing is slow on purpose, so a long list is shared between four threads.
+        let hashes = std::thread::scope(|s| {
+            let parts: Vec<_> = b.chunks(b.len().div_ceil(4)).map(|part| s.spawn(move || part.iter().map(hash).collect::<Res<Vec<_>>>())).collect();
+            parts.into_iter().map(|p| p.join().expect("hashing doesn't panic")).collect::<Res<Vec<_>>>()
+        })?;
+        a.store.write(|tx| {
+            for (NewUser { user, .. }, hash) in b.into_iter().zip(hashes.into_iter().flatten()) {
+                let name = user.name.clone();
+                auth::create_user(tx, user, hash, true).map_err(|e| about(&name, e))?;
+            }
+            Ok(())
+        })?;
         Ok(Json(done()))
     })
     .await
@@ -382,6 +426,19 @@ async fn reset_password(State(app): State<App>, Admin(me): Admin, Path(id): Path
         Ok(Json(done()))
     })
     .await
+}
+
+async fn group_list(State(app): State<App>, _: Me) -> Res<Json<Vec<Group>>> {
+    reply(app, |a| a.store.read(|tx| groups::list(tx))).await
+}
+async fn add_group(State(app): State<App>, _: Admin, Json(b): Json<GroupInput>) -> Done {
+    reply(app, move |a| a.store.write(|tx| groups::save(tx, b, None)).map(|_| done())).await
+}
+async fn edit_group(State(app): State<App>, _: Admin, Path(id): Path<u64>, Json(b): Json<GroupInput>) -> Done {
+    reply(app, move |a| a.store.write(|tx| groups::save(tx, b, Some(id))).map(|_| done())).await
+}
+async fn remove_group(State(app): State<App>, _: Admin, Path(id): Path<u64>) -> Done {
+    reply(app, move |a| a.store.write(|tx| tx.del(GROUPS, id)).map(|_| done())).await
 }
 
 // ---- Mail ----
@@ -537,6 +594,12 @@ async fn edit_shift(State(app): State<App>, _: Admin, Path(id): Path<u64>, Json(
 async fn remove_shift(State(app): State<App>, _: Admin, Path(id): Path<u64>) -> Done {
     reply(app, move |a| a.store.write(|tx| tx.del(SHIFTS, id)).map(|_| done())).await
 }
+async fn mark_shift(State(app): State<App>, _: Admin, Path(id): Path<u64>, Json(b): Json<Mark>) -> Done {
+    reply(app, move |a| a.store.write(|tx| wages::mark(tx, id, b, local_now()?)).map(|_| done())).await
+}
+async fn pay(State(app): State<App>, _: Admin, Query(q): Query<Range>) -> Res<Json<wages::Report>> {
+    reply(app, move |a| a.store.read(|tx| wages::report(tx, &q.from, &q.to, local_now()?))).await
+}
 async fn copy_week(State(app): State<App>, _: Admin, Json(b): Json<Range>) -> Res<Json<schedule::Copied>> {
     reply(app, move |a| a.store.write(|tx| schedule::copy_week(tx, &b.from, &b.to))).await
 }
@@ -568,6 +631,10 @@ struct SettingsInput {
     org: String,
     domain: String,
     templates: Vec<Template>,
+    max_minutes: Option<u32>,
+    /// A new default hourly wage; None leaves it as it is.
+    wage: Option<RateInput>,
+    currency: String,
 }
 
 async fn save_settings(State(app): State<App>, _: Admin, Json(b): Json<SettingsInput>) -> Done {
@@ -581,6 +648,14 @@ async fn save_settings(State(app): State<App>, _: Admin, Json(b): Json<SettingsI
                 s.old_domains.retain(|d| *d != s.domain);
             }
             s.org = required(&b.org, 60, "The company name")?;
+            s.max_minutes = wages::valid_max(b.max_minutes)?;
+            if let Some(w) = b.wage {
+                wages::set_rate(&mut s.wages, w)?;
+            }
+            if b.currency.len() != 3 || !b.currency.bytes().all(|c| c.is_ascii_uppercase()) {
+                return Err(fail(400, "The currency is a three-letter code such as HUF or EUR."));
+            }
+            s.currency = b.currency;
             s.templates = b.templates;
             s.templates.truncate(20);
             for t in &mut s.templates {

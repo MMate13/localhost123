@@ -7,6 +7,13 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// This computer's local time, in minutes since 1970 as if it were UTC, like the
+/// times of shifts.
+pub fn local_now() -> Res<i64> {
+    let t = jiff::ZonedDateTime::now();
+    Ok(day_number(&t.date().to_string())? * 1440 + t.hour() as i64 * 60 + t.minute() as i64)
+}
+
 /// Days since 1970-01-01 for a `YYYY-MM-DD` date.
 pub fn day_number(date: &str) -> Res<i64> {
     let bad = || fail(400, format!("“{date}” is not a valid date."));
@@ -52,6 +59,10 @@ pub fn minutes(time: &str) -> Res<i64> {
         Some((h, m)) if h < 24 && m < 60 && !time.contains('+') => Ok(h as i64 * 60 + m as i64),
         _ => Err(fail(400, format!("“{time}” is not a valid time."))),
     }
+}
+
+pub fn hours_text(minutes: i64) -> String {
+    format!("{} h", (minutes as f64 / 60.0 * 100.0).round() / 100.0)
 }
 
 /// Trims, turns control characters into spaces and limits the length, so a value

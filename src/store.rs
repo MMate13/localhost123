@@ -17,6 +17,7 @@ pub const USAGE: Table = TableDefinition::new("usage");
 pub const SHIFTS: Table = TableDefinition::new("shifts");
 pub const HOLIDAYS: Table = TableDefinition::new("holidays");
 pub const MAILLOG: Table = TableDefinition::new("mail_log");
+pub const GROUPS: Table = TableDefinition::new("groups");
 /// Settings, sessions ("session:…") and usernames ("name:…").
 const NAMED: TableDefinition<&str, &[u8]> = TableDefinition::new("named");
 
@@ -39,6 +40,31 @@ pub struct User {
     /// Argon2id hash; the password itself is never stored.
     pub hash: String,
     pub created: i64,
+    /// Longest working week in minutes; None uses the default from the settings.
+    #[serde(default)]
+    pub max_minutes: Option<u32>,
+    #[serde(default)]
+    pub wages: Vec<Rate>,
+}
+
+/// An hourly wage that applies from a day on, in hundredths of the currency.
+/// Kept as a history, oldest first, so a raise doesn't change earlier pay.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rate {
+    pub from: String,
+    pub wage: Option<u64>,
+}
+
+/// People who share a mail address and a section in the schedule. A person can be
+/// in several groups, or in none.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Group {
+    pub id: u64,
+    pub name: String,
+    /// The part before the @. Never the same as a username.
+    pub address: String,
+    pub color: u8,
+    pub members: Vec<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -56,6 +82,17 @@ pub struct Settings {
     /// Earlier domains still accepted for delivery, so old addresses keep working.
     pub old_domains: Vec<String>,
     pub templates: Vec<Template>,
+    /// Defaults for people without their own.
+    #[serde(default)]
+    pub max_minutes: Option<u32>,
+    #[serde(default)]
+    pub wages: Vec<Rate>,
+    /// ISO 4217 code.
+    #[serde(default = "default_currency")]
+    pub currency: String,
+}
+pub fn default_currency() -> String {
+    "HUF".into()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,6 +134,16 @@ pub struct Msg {
     pub attachments: usize,
 }
 
+/// How a shift went. Until an administrator says otherwise, it was completed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    #[default]
+    Completed,
+    Unfinished,
+    Absent,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Shift {
     pub id: u64,
@@ -107,6 +154,11 @@ pub struct Shift {
     pub label: String,
     pub note: String,
     pub color: u8,
+    #[serde(default)]
+    pub outcome: Outcome,
+    /// Minutes worked in an unfinished shift.
+    #[serde(default)]
+    pub worked: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -160,7 +212,7 @@ impl Store {
     pub fn open(path: &Path) -> Res<Store> {
         let db = Database::builder().set_cache_size(64 << 20).create(path)?;
         let tx = db.begin_write()?;
-        for t in [USERS, MSGS, BLOBS, BLOB_REFS, USAGE, SHIFTS, HOLIDAYS, MAILLOG] {
+        for t in [USERS, MSGS, BLOBS, BLOB_REFS, USAGE, SHIFTS, HOLIDAYS, MAILLOG, GROUPS] {
             tx.open_table(t)?;
         }
         tx.open_table(NAMED)?;

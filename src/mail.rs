@@ -1,5 +1,6 @@
 //! Mailboxes: composing, delivering, listing and removing messages.
 use crate::error::{fail, Res};
+use crate::groups;
 use crate::store::*;
 use crate::util::{line, now};
 use mail_builder::{headers::address::Address, MessageBuilder};
@@ -21,21 +22,40 @@ pub fn is_local(domain: &str, s: &Settings) -> bool {
     domain.eq_ignore_ascii_case(&s.domain) || s.old_domains.iter().any(|d| d.eq_ignore_ascii_case(domain))
 }
 
+/// What an address stands for.
+pub struct Target {
+    pub addr: Addr,
+    pub users: Vec<User>,
+    pub group: bool,
+}
+
 /// Finds the mailboxes behind an address; a bare username counts as local.
-pub fn resolve(tx: &impl Tx, s: &Settings, address: &str) -> Res<Vec<User>> {
+pub fn resolve(tx: &impl Tx, s: &Settings, address: &str) -> Res<Target> {
     let address = address.trim().trim_start_matches('<').trim_end_matches('>').to_lowercase();
     let (name, domain) = address.rsplit_once('@').unwrap_or((&address, &s.domain));
     if !is_local(domain, s) {
         return Err(fail(400, format!("“{address}” is outside {}. This server only delivers mail locally.", s.domain)));
     }
     if name == "postmaster" {
-        return Ok(tx.all::<User>(USERS)?.into_iter().filter(|u| u.admin && u.active).collect());
+        let users = tx.all::<User>(USERS)?.into_iter().filter(|u| u.admin && u.active).collect();
+        return Ok(Target { addr: Addr { name: "Administrators".into(), email: format!("postmaster@{}", s.domain) }, users, group: false });
     }
     if name == "scheduler" {
         return Err(fail(400, "The scheduler sends automatic messages and can't receive replies."));
     }
+    if let Some(g) = groups::by_address(tx, name)? {
+        let mut users = vec![];
+        for id in &g.members {
+            users.push(tx.user(*id)?);
+        }
+        users.retain(|u| u.active);
+        if users.is_empty() {
+            return Err(fail(400, format!("Nobody in the group {} can receive mail.", g.name)));
+        }
+        return Ok(Target { addr: Addr { email: format!("{}@{}", g.address, s.domain), name: g.name }, users, group: true });
+    }
     match tx.user_by_name(name)? {
-        Some(u) if u.active => Ok(vec![u]),
+        Some(u) if u.active => Ok(Target { addr: address_of(&u, s), users: vec![u], group: false }),
         Some(u) => Err(fail(400, format!("{}'s account is deactivated, so it can't receive mail.", u.name))),
         None => Err(fail(400, format!("There is no mailbox “{address}”."))),
     }
@@ -221,15 +241,18 @@ pub fn log_refusal(store: &Store, env: &Envelope, to: &str, size: u64, reason: &
     let _ = store.write(|tx| log(tx, env, &line(to, 500), "", size, Some(reason)));
 }
 
-/// What `strict` addresses resolve to: header addresses and unique mailboxes.
-fn recipients(tx: &impl Tx, s: &Settings, list: &[String], boxes: &mut Vec<User>) -> Res<Vec<Addr>> {
+/// What the sender's addresses resolve to: header addresses and unique mailboxes.
+fn recipients(tx: &impl Tx, s: &Settings, sender: &User, list: &[String], boxes: &mut Vec<User>) -> Res<Vec<Addr>> {
     let mut out: Vec<Addr> = Vec::new();
     for a in list.iter().map(|a| a.trim()).filter(|a| !a.is_empty()) {
-        let users = resolve(tx, s, a)?;
-        let addr = match users.as_slice() {
-            [u] if !a.to_lowercase().starts_with("postmaster") => address_of(u, s),
-            _ => Addr { name: "Administrators".into(), email: format!("postmaster@{}", s.domain) },
-        };
+        let Target { addr, mut users, group } = resolve(tx, s, a)?;
+        if group {
+            // Senders have their copy in Sent already.
+            users.retain(|u| u.id != sender.id);
+            if users.is_empty() {
+                return Err(fail(400, format!("There is nobody else in the group {}.", addr.name)));
+            }
+        }
         if !out.contains(&addr) {
             out.push(addr);
         }
@@ -246,9 +269,9 @@ fn recipients(tx: &impl Tx, s: &Settings, list: &[String], boxes: &mut Vec<User>
 pub fn send(tx: &impl WriteTx, sender: &User, d: &Draft, draft_id: Option<u64>) -> Res<()> {
     let s = tx.settings()?;
     let mut boxes = Vec::new();
-    let to = recipients(tx, &s, &d.to, &mut boxes)?;
-    let cc = recipients(tx, &s, &d.cc, &mut boxes)?;
-    let bcc = recipients(tx, &s, &d.bcc, &mut boxes)?;
+    let to = recipients(tx, &s, sender, &d.to, &mut boxes)?;
+    let cc = recipients(tx, &s, sender, &d.cc, &mut boxes)?;
+    let bcc = recipients(tx, &s, sender, &d.bcc, &mut boxes)?;
     if boxes.is_empty() {
         return Err(fail(400, "Add at least one recipient."));
     }

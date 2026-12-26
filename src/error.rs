@@ -5,11 +5,16 @@ use axum::{http::StatusCode, response::IntoResponse, Json};
 pub struct Error {
     pub status: u16,
     pub msg: String,
+    /// The request goes through if the user confirms it.
+    pub confirm: bool,
 }
 pub type Res<T> = Result<T, Error>;
 
 pub fn fail(status: u16, msg: impl Into<String>) -> Error {
-    Error { status, msg: msg.into() }
+    Error { status, msg: msg.into(), confirm: false }
+}
+pub fn ask(msg: impl Into<String>) -> Error {
+    Error { confirm: true, ..fail(409, msg) }
 }
 
 impl std::fmt::Display for Error {
@@ -37,6 +42,6 @@ internal!(
 impl IntoResponse for Error {
     fn into_response(self) -> axum::response::Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, Json(serde_json::json!({ "error": self.msg }))).into_response()
+        (status, Json(serde_json::json!({ "error": self.msg, "confirm": self.confirm }))).into_response()
     }
 }

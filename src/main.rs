@@ -1,6 +1,7 @@
 //! localhost123: local mail and shift scheduling, used through a web browser.
 mod auth;
 mod error;
+mod groups;
 mod mail;
 mod schedule;
 mod smtp;
@@ -8,6 +9,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod util;
+mod wages;
 mod web;
 
 use std::net::SocketAddr;

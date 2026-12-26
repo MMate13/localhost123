@@ -1,7 +1,9 @@
 //! Passwords, sessions and accounts.
 use crate::error::{fail, Res};
+use crate::groups;
 use crate::store::*;
 use crate::util::{line, now, required};
+use crate::wages::{set_rate, valid_max, RateInput};
 use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use serde::Deserialize;
@@ -129,7 +131,8 @@ pub fn end_sessions(tx: &impl WriteTx, user: u64, keep: Option<&str>) -> Res<()>
     Ok(())
 }
 
-fn valid_username(s: &str) -> Res<String> {
+/// Checks a username, or a group's address: both share one set of names.
+pub fn valid_username(s: &str) -> Res<String> {
     let s = s.trim().to_lowercase();
     let ok = (2..=32).contains(&s.len())
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
@@ -137,10 +140,10 @@ fn valid_username(s: &str) -> Res<String> {
         && !s.ends_with('.')
         && !s.contains("..");
     if !ok {
-        return Err(fail(400, "Usernames are 2 to 32 characters: letters a–z, digits, dots, dashes and underscores."));
+        return Err(fail(400, "Usernames and group addresses are 2 to 32 characters: letters a–z, digits, dots, dashes and underscores."));
     }
     if RESERVED.contains(&s.as_str()) {
-        return Err(fail(400, format!("“{s}” is used by the server itself. Pick another username.")));
+        return Err(fail(400, format!("“{s}” is used by the server itself. Pick another name.")));
     }
     Ok(s)
 }
@@ -159,6 +162,16 @@ pub fn valid_domain(s: &str) -> Res<String> {
     Ok(s)
 }
 
+fn free_username(tx: &impl Tx, username: &str) -> Res<()> {
+    if tx.named_raw(&format!("name:{username}"))?.is_some() {
+        return Err(fail(409, format!("The username “{username}” is already taken.")));
+    }
+    match groups::by_address(tx, username)? {
+        Some(g) => Err(fail(409, format!("“{username}” is already the address of the group {}.", g.name))),
+        None => Ok(()),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct UserInput {
     pub username: String,
@@ -174,6 +187,14 @@ pub struct UserInput {
     #[serde(default = "yes")]
     pub active: bool,
     pub quota: Option<u64>,
+    #[serde(default)]
+    pub max_minutes: Option<u32>,
+    /// A new hourly wage; None leaves it as it is.
+    #[serde(default)]
+    pub wage: Option<RateInput>,
+    /// The groups to be in; None leaves them as they are.
+    #[serde(default)]
+    pub groups: Option<Vec<u64>>,
 }
 fn yes() -> bool {
     true
@@ -181,8 +202,10 @@ fn yes() -> bool {
 
 pub fn create_user(tx: &impl WriteTx, input: UserInput, hash: String, must_change: bool) -> Res<User> {
     let username = valid_username(&input.username)?;
-    if tx.named_raw(&format!("name:{username}"))?.is_some() {
-        return Err(fail(409, format!("The username “{username}” is already taken.")));
+    free_username(tx, &username)?;
+    let mut wages = vec![];
+    if let Some(w) = input.wage {
+        set_rate(&mut wages, w)?;
     }
     let user = User {
         id: tx.next_id()?,
@@ -196,6 +219,8 @@ pub fn create_user(tx: &impl WriteTx, input: UserInput, hash: String, must_chang
         quota: input.quota.unwrap_or(DEFAULT_QUOTA),
         hash,
         created: now(),
+        max_minutes: valid_max(input.max_minutes)?,
+        wages,
         username,
     };
     if user.id >= 1 << 23 {
@@ -203,6 +228,9 @@ pub fn create_user(tx: &impl WriteTx, input: UserInput, hash: String, must_chang
     }
     tx.put(USERS, user.id, &user)?;
     tx.put_named(&format!("name:{}", user.username), &user.id)?;
+    if let Some(g) = input.groups {
+        groups::set_groups(tx, user.id, &g)?;
+    }
     Ok(user)
 }
 
@@ -220,9 +248,7 @@ pub fn update_user(tx: &impl WriteTx, id: u64, input: UserInput) -> Res<User> {
     }
     let username = valid_username(&input.username)?;
     if username != u.username {
-        if tx.named_raw(&format!("name:{username}"))?.is_some() {
-            return Err(fail(409, format!("The username “{username}” is already taken.")));
-        }
+        free_username(tx, &username)?;
         tx.del_named(&format!("name:{}", u.username))?;
         tx.put_named(&format!("name:{username}"), &id)?;
         u.username = username;
@@ -234,7 +260,14 @@ pub fn update_user(tx: &impl WriteTx, id: u64, input: UserInput) -> Res<User> {
     u.scheduled = input.scheduled;
     u.active = input.active;
     u.quota = input.quota.unwrap_or(u.quota);
+    u.max_minutes = valid_max(input.max_minutes)?;
+    if let Some(w) = input.wage {
+        set_rate(&mut u.wages, w)?;
+    }
     tx.put(USERS, id, &u)?;
+    if let Some(g) = input.groups {
+        groups::set_groups(tx, id, &g)?;
+    }
     if !u.active {
         end_sessions(tx, id, None)?;
     }
@@ -256,6 +289,7 @@ pub fn delete_user(tx: &impl WriteTx, id: u64) -> Res<()> {
     for h in tx.all::<Holiday>(HOLIDAYS)?.iter().filter(|h| h.user == id) {
         tx.del(HOLIDAYS, h.id)?;
     }
+    groups::set_groups(tx, id, &[])?;
     end_sessions(tx, id, None)?;
     tx.del(USAGE, id)?;
     tx.del_named(&format!("name:{}", u.username))?;
