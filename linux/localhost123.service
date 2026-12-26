@@ -1,0 +1,15 @@
+# Starts localhost123 with the computer. See docs/tutorial.md.
+[Unit]
+Description=localhost123: local mail and shift scheduling
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/localhost123 --data /var/lib/localhost123
+# Runs as an account of its own, which can write only to its data folder.
+DynamicUser=yes
+StateDirectory=localhost123
+StateDirectoryMode=0700
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

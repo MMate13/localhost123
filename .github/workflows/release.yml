@@ -1,0 +1,33 @@
+# Pushing a tag such as v0.2.0 tests localhost123 on Linux, builds it and
+# publishes it as a release. The program is static, so it runs on any 64-bit
+# x86 distribution.
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target $TARGET
+      - run: cargo +stable test --locked --target $TARGET
+      - run: cargo +stable build --locked --release --target $TARGET
+      - name: Pack
+        run: |
+          mkdir localhost123
+          cp target/$TARGET/release/localhost123 linux/localhost123.service localhost123/
+          tar czf localhost123-linux-x86_64.tar.gz localhost123
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" localhost123-linux-x86_64.tar.gz
+          --verify-tag --title "localhost123 $GITHUB_REF_NAME" --notes-file linux/release-notes.md

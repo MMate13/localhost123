@@ -12,9 +12,15 @@ Mail and shift scheduling for a team, hosted on your own machine and used throug
 - **Wages**: hours and pay per person for a month or any other period, worked out from the schedule. A shift counts as completed once it has ended, unless an administrator marks it as unfinished (only the hours worked are paid) or no attendance (not paid). A 30-minute unpaid break is taken off every shift worked. Only administrators see wages.
 - **Dino break**: the game from LAN Scout, for everyone.
 
+![A week in the schedule, group by group](docs/images/schedule.png)
+
+**New here? The [tutorial](docs/tutorial.md) goes through it step by step.**
+
 ## Run it
 
-You need [Rust](https://rustup.rs).
+On Linux (64-bit Intel or AMD), download the [latest release](https://github.com/MMate13/localhost123/releases/latest), unpack it and run `./localhost123`. The tutorial shows how to [start it with the computer](docs/tutorial.md#8-keep-it-running-on-linux).
+
+On Windows, or to build it yourself, you need [Rust](https://rustup.rs):
 
 ```
 cargo run --release
@@ -45,6 +51,8 @@ Open <http://localhost:8080>. The first visit asks you to create the administrat
 ## Development
 
 `cargo test` runs the tests. The website is plain HTML, CSS and JavaScript in `web/`, built into the program.
+
+To publish a Linux release, set the version in `Cargo.toml` and push a tag such as `v0.2.0`. GitHub then runs the tests, builds the program and publishes it (`.github/workflows/release.yml`).
 
 | File | |
 |---|---|

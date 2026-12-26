@@ -15,7 +15,7 @@ mod wages;
 mod web;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -78,9 +78,30 @@ async fn listen(address: &str, what: &str) -> Result<TcpListener, String> {
     TcpListener::bind(address).await.map_err(|e| format!("can't open {address} for {what}: {e}"))
 }
 
+/// Creates the data folder. Mail in it is readable, so on Linux a new folder is
+/// closed to the other accounts of the computer.
+fn create_data(folder: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.recursive(true).create(folder)
+}
+
+/// Waits for Ctrl+C, or on Linux for the signal systemd stops programs with.
+async fn stopped() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = term.recv() => return,
+            _ = tokio::signal::ctrl_c() => return,
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 async fn start() -> Result<(), String> {
     let o = options()?;
-    std::fs::create_dir_all(&o.data).map_err(|e| format!("can't create {}: {e}", o.data.display()))?;
+    create_data(&o.data).map_err(|e| format!("can't create {}: {e}", o.data.display()))?;
     let file = o.data.join("localhost123.redb");
     let store = store::Store::open(&file).map_err(|_| format!("can't open {}. Is localhost123 already running?", file.display()))?;
     let http = listen(&o.http, "the web interface").await?;
@@ -104,7 +125,7 @@ async fn start() -> Result<(), String> {
     // without waiting for open connections loses nothing.
     tokio::select! {
         r = axum::serve(http, service) => r.map_err(|e| e.to_string()),
-        _ = tokio::signal::ctrl_c() => Ok(println!("Stopped.")),
+        _ = stopped() => Ok(println!("Stopped.")),
     }
 }
 
