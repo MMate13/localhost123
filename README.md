@@ -18,9 +18,9 @@ Mail and shift scheduling for a team, hosted on your own machine and used throug
 
 ## Run it
 
-On Linux (64-bit Intel or AMD), download the [latest release](https://github.com/MMate13/localhost123/releases/latest), unpack it and run `./localhost123`. The tutorial shows how to [start it with the computer](docs/tutorial.md#8-keep-it-running-on-linux).
+Download the [latest release](https://github.com/MMate13/localhost123/releases/latest) for Windows or Linux (64-bit Intel or AMD), unpack it and run `localhost123`. The tutorial shows how to [start it with the computer](docs/tutorial.md#8-keep-it-running).
 
-On Windows, or to build it yourself, you need [Rust](https://rustup.rs):
+To build it yourself, you need [Rust](https://rustup.rs):
 
 ```
 cargo run --release
@@ -52,7 +52,7 @@ Open <http://localhost:8080>. The first visit asks you to create the administrat
 
 `cargo test` runs the tests. The website is plain HTML, CSS and JavaScript in `web/`, built into the program.
 
-To publish a Linux release, set the version in `Cargo.toml` and push a tag such as `v0.2.0`. GitHub then runs the tests, builds the program and publishes it (`.github/workflows/release.yml`).
+To publish a release, set the version in `Cargo.toml`, push the commit, and then push a tag such as `v0.2.1`. GitHub runs the tests, builds the program for Windows and Linux and publishes both (`.github/workflows/release.yml`).
 
 | File | |
 |---|---|

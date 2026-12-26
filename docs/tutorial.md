@@ -9,25 +9,25 @@ This takes you from nothing to a planned week in about 15 minutes. You need one 
 5. [Answer holiday requests](#5-answer-holiday-requests)
 6. [Send mail](#6-send-mail)
 7. [Check the wages](#7-check-the-wages)
-8. [Keep it running on Linux](#8-keep-it-running-on-linux)
+8. [Keep it running](#8-keep-it-running)
 
 ## 1. Start it
 
-**Linux** (64-bit Intel or AMD, any distribution). Download, unpack and run it:
+Both downloads are for 64-bit Intel and AMD computers.
+
+**Windows.** Download [localhost123-windows-x86_64.zip](https://github.com/MMate13/localhost123/releases/latest/download/localhost123-windows-x86_64.zip), right-click it and choose **Extract All**. Put `localhost123.exe` in a folder where it can stay, and double-click it.
+
+- Windows may warn about an unknown publisher, because the program isn't signed. Choose **More info**, then **Run anyway**.
+- When the firewall asks, allow access on private networks. Otherwise only this computer can open the page.
+- If the window closes at once, localhost123 is probably already running.
+
+**Linux**, any distribution. Download, unpack and run it:
 
 ```
 curl -LO https://github.com/MMate13/localhost123/releases/latest/download/localhost123-linux-x86_64.tar.gz
 tar xzf localhost123-linux-x86_64.tar.gz
 cd localhost123
 ./localhost123
-```
-
-**Windows, or building it yourself.** Install [Rust](https://rustup.rs) and [Git](https://git-scm.com), then:
-
-```
-git clone https://github.com/MMate13/localhost123.git
-cd localhost123
-cargo run --release
 ```
 
 It prints its address and the folder it keeps its data in. Leave the window open, and press Ctrl+C when you want to stop it.
@@ -51,7 +51,7 @@ The mail domain is only used inside localhost123, so you don't have to own it. S
 
 Your team opens `http://<address of your computer>:8080` and signs in. On Linux, `hostname -I` shows the address; on Windows, `ipconfig` does. Everyone chooses their own password the first time.
 
-If the page doesn't open on other computers, the firewall is probably blocking it. On Ubuntu, run `sudo ufw allow 8080/tcp`. On Windows, allow localhost123 when Windows asks.
+If the page doesn't open on other computers, the firewall is probably blocking it. On Ubuntu, run `sudo ufw allow 8080/tcp`. On Windows, search the Start menu for **Allow an app through Windows Firewall** and tick localhost123 for private networks.
 
 ## 4. Plan a week
 
@@ -83,9 +83,27 @@ Open **Mail** and write a message. Start typing a name or a group to pick who ge
 
 A shift counts as worked once it has ended. If someone left early or didn't come, press **More** next to their name, then **Attendance**. A 30-minute unpaid break is taken off every shift.
 
-## 8. Keep it running on Linux
+## 8. Keep it running
 
-So far localhost123 stops when you close the window. To start it with the computer instead, press Ctrl+C and install it as a service. Run this in the unpacked `localhost123` folder:
+So far localhost123 stops when you close its window. Here is how to start it with the computer, back it up and update it.
+
+### On Windows
+
+**Start it when you sign in:**
+
+1. Right-click `localhost123.exe` and choose **Create shortcut** (on Windows 11, look under **Show more options**).
+2. Press Windows+R, type `shell:startup` and press Enter. A folder opens.
+3. Move the shortcut into that folder.
+
+To keep its window out of the way, right-click the shortcut, choose **Properties** and set **Run** to **Minimized**.
+
+**Back up:** press Ctrl+C in its window to stop it. Press Windows+R, type `%LOCALAPPDATA%\localhost123` and press Enter, then copy `localhost123.redb` somewhere safe. The mail in it can be read, so keep the copy private. Start localhost123 again.
+
+**Update:** make a backup, then replace `localhost123.exe` with the new one while localhost123 is stopped. Your data stays.
+
+### On Linux
+
+Press Ctrl+C to stop localhost123, and install it as a service. Run this in the unpacked `localhost123` folder:
 
 ```
 sudo install -m 755 localhost123 /usr/local/bin/
@@ -120,5 +138,7 @@ sudo systemctl start localhost123
 sudo install -m 755 localhost123 /usr/local/bin/
 sudo systemctl restart localhost123
 ```
+
+### On both
 
 Before you open it to anything beyond a network you trust, read [Good to know](../README.md#good-to-know): the connection is not encrypted.

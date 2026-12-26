@@ -1,20 +1,20 @@
-# Pushing a tag such as v0.2.0 tests localhost123 on Linux, builds it and
-# publishes it as a release. The program is static, so it runs on any 64-bit
-# x86 distribution.
+# Pushing a tag such as v0.2.1 tests and builds localhost123 on Linux and
+# Windows. If both succeed, the programs are published as a release. They need
+# nothing else installed: the one for Linux is static and runs on any 64-bit
+# x86 distribution, the one for Windows uses only what comes with Windows.
 name: Release
 on:
   push:
     tags: ['v*']
 
 permissions:
-  contents: write
-
-env:
-  TARGET: x86_64-unknown-linux-musl
+  contents: read
 
 jobs:
   linux:
     runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --target $TARGET
@@ -25,9 +25,47 @@ jobs:
           mkdir localhost123
           cp target/$TARGET/release/localhost123 linux/localhost123.service localhost123/
           tar czf localhost123-linux-x86_64.tar.gz localhost123
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: localhost123-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    env:
+      TOOLCHAIN: stable-x86_64-pc-windows-gnu
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install $TOOLCHAIN --profile minimal
+      - run: cargo +$TOOLCHAIN test --locked
+      - run: cargo +$TOOLCHAIN build --locked --release
+      - name: Pack
+        shell: pwsh
+        run: Compress-Archive target/release/localhost123.exe localhost123-windows-x86_64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: localhost123-windows-x86_64.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: >
-          gh release create "$GITHUB_REF_NAME" localhost123-linux-x86_64.tar.gz
-          --verify-tag --title "localhost123 $GITHUB_REF_NAME" --notes-file linux/release-notes.md
+          gh release create "$GITHUB_REF_NAME" files/*
+          --verify-tag --title "localhost123 $GITHUB_REF_NAME" --notes-file .github/release-notes.md

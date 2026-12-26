@@ -1,6 +1,6 @@
 [package]
 name = "localhost123"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Self-hosted local mail and shift scheduling with a web interface"
 
